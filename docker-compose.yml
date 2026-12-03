@@ -1,0 +1,51 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: abutron
+      POSTGRES_USER: abutron
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-local-development-only}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U abutron -d abutron"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    # No host port is exposed by default; keep the database private to Compose.
+
+  api:
+    build: .
+    environment:
+      DATABASE_URL: postgresql+psycopg://abutron:${POSTGRES_PASSWORD:-local-development-only}@postgres:5432/abutron
+      ENVIRONMENT: ${ENVIRONMENT:-development}
+      AUTO_CREATE_SCHEMA: "false"
+      DATA_PROVIDER: ${DATA_PROVIDER:-fixture}
+      AGENT_PROVIDER: ${AGENT_PROVIDER:-deterministic}
+      MODEL_BASE_URL: ${MODEL_BASE_URL:-http://host.docker.internal:11434/v1}
+      MODEL_NAME: ${MODEL_NAME:-deterministic-research-v1}
+      MODEL_API_KEY: ${MODEL_API_KEY:-}
+      MODEL_TIMEOUT_SECONDS: ${MODEL_TIMEOUT_SECONDS:-45}
+      MODEL_MAX_OUTPUT_TOKENS: ${MODEL_MAX_OUTPUT_TOKENS:-1400}
+      MODEL_COST_BUDGET_USD: ${MODEL_COST_BUDGET_USD:-0.25}
+      RUN_COST_BUDGET_USD: ${RUN_COST_BUDGET_USD:-1.00}
+      MAX_ACTIVE_RUNS: ${MAX_ACTIVE_RUNS:-3}
+      RUN_TIMEOUT_SECONDS: ${RUN_TIMEOUT_SECONDS:-300}
+      MODEL_INPUT_COST_PER_MILLION: ${MODEL_INPUT_COST_PER_MILLION:-0}
+      MODEL_OUTPUT_COST_PER_MILLION: ${MODEL_OUTPUT_COST_PER_MILLION:-0}
+      PUBLIC_DATA_USER_AGENT: ${PUBLIC_DATA_USER_AGENT:-AbutronResearch/0.2 research-contact@example.invalid}
+      ABUTRON_RESEARCHER_KEY: ${ABUTRON_RESEARCHER_KEY:-}
+      ABUTRON_ADMIN_KEY: ${ABUTRON_ADMIN_KEY:-}
+      SCHEDULER_ENABLED: ${SCHEDULER_ENABLED:-false}
+      SCHEDULER_TIME_UTC: ${SCHEDULER_TIME_UTC:-02:30}
+      SCHEDULER_TICKERS: ${SCHEDULER_TICKERS:-NVDA}
+      FRONTEND_DIST: /app/dist
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
