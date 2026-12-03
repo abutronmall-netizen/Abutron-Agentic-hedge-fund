@@ -11,3 +11,5 @@
 .ros-up,.ros-sig-buy_bias,.ros-ok{color:#1a9e55}
 .ros-down,.ros-sig-sell_bias,.ros-stale{color:#d64545}
 .ros-flat,.ros-no_data,.ros-sig-neutral{opacity:.75}
+.ros-table td[title]{cursor:help}
+.ros-panel .ros-table td:last-child{white-space:normal}
