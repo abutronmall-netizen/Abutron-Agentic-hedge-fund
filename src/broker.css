@@ -1,0 +1,64 @@
+
+/* Broker connectivity: deliberately separate from the internal paper ledger. */
+.broker-panel { margin-top: 18px; overflow: hidden; }
+.broker-header-actions, .broker-row-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.broker-lock-banner { display: flex; gap: 12px; align-items: center; margin: 0 22px 18px; padding: 14px 16px; border: 1px solid #d9c9a8; background: #fbf7ef; color: #665438; border-radius: 8px; }
+.broker-lock-banner > svg { flex: 0 0 auto; }
+.broker-lock-banner > div { flex: 1; }
+.broker-lock-banner strong { font-size: 12px; }
+.broker-lock-banner p { margin: 4px 0 0; font-size: 11px; line-height: 1.55; color: #7b6a50; }
+.broker-lock-banner .button { flex: 0 0 auto; }
+.broker-runtime-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; padding: 0 22px 20px; }
+.broker-runtime-grid article { padding: 13px 14px; border: 1px solid var(--line); border-radius: 7px; background: #f8f9f7; display: flex; flex-direction: column; gap: 5px; }
+.broker-runtime-grid article > span { font-size: 9px; letter-spacing: .1em; color: var(--muted); font-weight: 700; }
+.broker-runtime-grid article strong { font-size: 12px; }
+.broker-runtime-grid article small { font-size: 10px; line-height: 1.5; color: var(--muted); }
+.broker-runtime-grid code { margin-top: 4px; color: #52685b; font-size: 10px; overflow-wrap: anywhere; }
+.broker-account-form, .broker-order-workflow { margin: 0 22px 20px; padding: 18px; border: 1px solid var(--line); background: #fbfcfa; border-radius: 8px; }
+.broker-section-heading { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; margin-bottom: 13px; }
+.broker-section-heading strong { font-size: 12px; }
+.broker-section-heading p { margin: 3px 0 0; color: var(--muted); font-size: 11px; line-height: 1.5; }
+.broker-section-heading > span { color: var(--muted); font-size: 9px; letter-spacing: .08em; }
+.broker-form-grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 12px; }
+.broker-panel label { display: flex; flex-direction: column; gap: 6px; color: #5f6a62; font-size: 10px; font-weight: 600; }
+.broker-panel input, .broker-panel select { width: 100%; min-width: 0; height: 36px; padding: 0 10px; border: 1px solid #d6dcd5; border-radius: 5px; background: white; color: var(--ink); font: inherit; font-size: 11px; }
+.broker-panel input:focus, .broker-panel select:focus { border-color: #668372; outline: 2px solid #e4ebe5; }
+.broker-panel input[readonly] { background: #f0f2ee; color: #647066; font-family: var(--mono); font-size: 9px; }
+.broker-panel input:disabled { background: #eff1ed; color: #929990; }
+.broker-panel .form-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+.broker-accounts, .broker-order-history { padding: 0 22px 20px; }
+.broker-empty { display: flex; gap: 10px; align-items: center; justify-content: center; min-height: 70px; padding: 16px; color: var(--muted); background: #f8f9f7; border: 1px dashed #d8ded7; border-radius: 6px; font-size: 11px; }
+.broker-empty strong { color: var(--ink); font-size: 12px; }
+.broker-empty p { margin: 3px 0 0; line-height: 1.5; }
+.broker-row-actions { min-width: 230px; }
+.broker-row-actions .button { font-size: 10px; padding: 7px 9px; }
+.broker-intent-form { display: grid; grid-template-columns: 1.6fr 1fr .7fr .9fr 1.5fr auto; gap: 10px; align-items: end; }
+.broker-intent-form > .button { height: 36px; white-space: nowrap; }
+.broker-confirmation { margin-top: 16px; padding: 15px; display: grid; grid-template-columns: 1.6fr 1fr auto; gap: 15px; align-items: end; border: 1px solid #b9cbbd; border-radius: 7px; background: #f2f7f2; }
+.broker-confirmation > div { display: flex; align-items: flex-start; gap: 10px; color: #315e4b; }
+.broker-confirmation strong { font-size: 11px; }
+.broker-confirmation p { margin: 4px 0; color: #53685a; font-size: 10px; line-height: 1.5; }
+.broker-confirmation code { font-size: 9px; overflow-wrap: anywhere; }
+.broker-confirmation .button { height: 36px; white-space: nowrap; }
+.broker-panel .order-status--unknown, .broker-panel .order-status--submitting, .broker-panel .order-status--partially_filled { background: #f7ead3; color: #8a5d19; }
+.broker-panel .order-status--validated, .broker-panel .order-status--accepted { background: #e4edf5; color: #385e7b; }
+.broker-panel .order-status--blocked, .broker-panel .order-status--validation_failed, .broker-panel .order-status--failed { background: #f6e4e0; color: #9b4638; }
+@media (max-width: 1250px) {
+  .broker-form-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .broker-intent-form { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .broker-confirmation { grid-template-columns: 1fr 1fr; }
+  .broker-confirmation > div { grid-column: 1 / -1; }
+}
+@media (max-width: 800px) {
+  .broker-runtime-grid { grid-template-columns: 1fr; }
+  .broker-lock-banner { align-items: flex-start; flex-wrap: wrap; }
+  .broker-form-grid, .broker-intent-form, .broker-confirmation { grid-template-columns: 1fr 1fr; }
+  .broker-intent-form > .button { grid-column: 1 / -1; }
+}
+@media (max-width: 540px) {
+  .broker-form-grid, .broker-intent-form, .broker-confirmation { grid-template-columns: 1fr; }
+  .broker-account-form, .broker-order-workflow { margin-left: 14px; margin-right: 14px; padding: 14px; }
+  .broker-runtime-grid, .broker-accounts, .broker-order-history { padding-left: 14px; padding-right: 14px; }
+  .broker-lock-banner { margin-left: 14px; margin-right: 14px; display: grid; grid-template-columns: auto minmax(0, 1fr); }
+  .broker-lock-banner .button { grid-column: 1 / -1; width: 100%; justify-content: center; }
+}

@@ -1,0 +1,15 @@
+.git
+.gitignore
+.arena
+.venv
+node_modules
+dist
+coverage
+*.db
+*.db-*
+.env
+**/__pycache__
+**/.pytest_cache
+**/.ruff_cache
+docs
+README.md

@@ -1,0 +1,3 @@
+# Optional official MetaTrader 5 runtime; requires a supported Windows host and terminal.
+-r requirements.txt
+MetaTrader5>=5,<6
