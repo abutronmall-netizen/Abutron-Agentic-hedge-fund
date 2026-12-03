@@ -4,6 +4,7 @@ import os
 import pytest
 
 from app.data import broker_files as bf
+from app.data import symbol_map as sm
 from app.data.symbol_map import FP_MARKETS, IC_MARKETS, V9_UNIVERSE, canonical_for, enabled_brokers
 from app.research_os import cli, scanner
 
@@ -129,3 +130,73 @@ def test_research_os_has_no_order_or_network_imports():
         src = path.read_text()
         for banned in ("brokers", "httpx", "requests", "socket", "MetaTrader5", "ctrader", "submit"):
             assert f"import {banned}" not in src and f"from .{banned}" not in src and "..services" not in src, (path, banned)
+
+
+IC_NAMES = {c: names[0] for c, names in sm.IC_CANDIDATES.items()}
+
+
+def _ic_dir(tmp_path):
+    quotes = ["ABUTRON_IC_QUOTES_V1", "IC", "-", "ICMarketsSC-Demo", "-", "DEMO", str(WRITTEN)]
+    bars = ["ABUTRON_IC_BARS_V1", "IC", "-", "ICMarketsSC-Demo", "-", "DEMO", str(WRITTEN)]
+    for canon, sym in IC_NAMES.items():
+        quotes.append(f"{canon}\t{sym}\t{WRITTEN + OFFSET - 5}\t100.0\t100.1")
+        for tf in ("M5", "M15", "H1", "H4"):
+            bars += _bars(canon, sym, tf, 120, 1000.0, 1.0)
+    d = tmp_path / "ic"
+    d.mkdir()
+    _write(d / "ABUTRON_IC_QUOTES_V1.txt", quotes + ["END\t13"])
+    _write(d / "ABUTRON_IC_BARS_V1.txt", bars + ["END\t1"])
+    return d
+
+
+@pytest.fixture
+def ic_enabled(monkeypatch):
+    insts = tuple(
+        sm.Instrument(i.canonical, i.asset_class, {
+            FP_MARKETS: i.brokers[FP_MARKETS],
+            IC_MARKETS: sm.BrokerSymbol(IC_NAMES[i.canonical], enabled=True, verified=True),
+        })
+        for i in V9_UNIVERSE
+    )
+    monkeypatch.setattr(sm, "V9_UNIVERSE", insts)
+    monkeypatch.setattr(bf, "canonical_for", sm.canonical_for)
+
+
+def test_ic_candidates_cover_the_universe_and_start_with_plain_or_variant_names():
+    assert set(sm.IC_CANDIDATES) == {i.canonical for i in V9_UNIVERSE}
+    assert all(names for names in sm.IC_CANDIDATES.values())
+
+
+def test_ic_parser_reads_feed_when_slot_enabled(tmp_path, ic_enabled):
+    snap = bf.read_ic_exports(str(_ic_dir(tmp_path)))
+    assert snap.broker == IC_MARKETS and snap.environment == "DEMO"
+    assert snap.broker_utc_offset_s == OFFSET
+    assert set(snap.quotes) == {i.canonical for i in V9_UNIVERSE}
+    assert len(snap.bars["US100"]["H4"]) == 120
+
+
+def test_ic_missing_files_are_tolerated_by_cli(export_dir, tmp_path, ic_enabled):
+    out = tmp_path / "r.json"
+    assert cli.main(["--fp-dir", str(export_dir), "--ic-dir", str(tmp_path / "nope"), "--out", str(out)]) == 0
+    report = json.loads(out.read_text())
+    assert [b["broker"] for b in report["brokers"]] == [FP_MARKETS]
+    assert report["pending_brokers"] == [IC_MARKETS]
+
+
+def test_ic_slot_disabled_keeps_ic_pending_even_with_files(export_dir, tmp_path):
+    out = tmp_path / "r.json"
+    ic = _ic_dir(tmp_path)
+    assert cli.main(["--fp-dir", str(export_dir), "--ic-dir", str(ic), "--out", str(out)]) == 0
+    report = json.loads(out.read_text())
+    assert [b["broker"] for b in report["brokers"]] == [FP_MARKETS] and report["pending_brokers"] == [IC_MARKETS]
+
+
+def test_cli_scans_fp_and_ic_side_by_side(export_dir, tmp_path, ic_enabled):
+    out, pub = tmp_path / "r.json", tmp_path / "p.json"
+    ic = _ic_dir(tmp_path)
+    assert cli.main(["--fp-dir", str(export_dir), "--ic-dir", str(ic), "--out", str(out), "--public-out", str(pub)]) == 0
+    report, public = json.loads(out.read_text()), json.loads(pub.read_text())
+    assert [b["broker"] for b in report["brokers"]] == [FP_MARKETS, IC_MARKETS]
+    assert report["pending_brokers"] == []
+    assert [m["broker"] for m in public["markets"]] == [FP_MARKETS, IC_MARKETS]
+    assert "ICMarketsSC" not in pub.read_text()

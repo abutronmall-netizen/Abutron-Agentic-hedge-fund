@@ -64,6 +64,26 @@ V9_UNIVERSE: tuple[Instrument, ...] = (
 _BY_CANONICAL = {i.canonical: i for i in V9_UNIVERSE}
 
 
+# Names the read-only IC feed EA tries (in order) for each canonical symbol on
+# ICMarketsSC-Demo. The EA logs which one resolved (ABUTRON_IC_RESOLVE_V1.txt); the
+# IC slot above is enabled only after that file confirms the names.
+IC_CANDIDATES: dict[str, tuple[str, ...]] = {
+    "XAUUSD": ("XAUUSD", "XAUUSD.a", "GOLD"),
+    "BTCUSD": ("BTCUSD", "BTCUSD.a"),
+    "EURUSD": ("EURUSD", "EURUSD.a"),
+    "GBPUSD": ("GBPUSD", "GBPUSD.a"),
+    "USDJPY": ("USDJPY", "USDJPY.a"),
+    "AUDUSD": ("AUDUSD", "AUDUSD.a"),
+    "US100": ("USTEC", "US100", "NAS100", "USTECH", "NDX100", "USTEC.a"),
+    "US30": ("US30", "DJ30", "DJI30", "WS30", "US30.a"),
+    "US500": ("US500", "SPX500", "SP500", "US500.a"),
+    "GER40": ("DE40", "GER40", "DAX40", "DE30", "GER30", "DE40.a"),
+    "XTIUSD": ("XTIUSD", "WTI", "USOIL", "XTIUSD.a", "USOUSD"),
+    "USDCHF": ("USDCHF", "USDCHF.a"),
+    "NZDUSD": ("NZDUSD", "NZDUSD.a"),
+}
+
+
 def canonical_for(broker: str, broker_symbol: str) -> str | None:
     """Return the canonical V9 name for an enabled broker symbol, else ``None``."""
     for inst in V9_UNIVERSE:

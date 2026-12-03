@@ -5,6 +5,8 @@ Supported exports (tab separated, 7 header lines, then rows, then ``END\t<n>``):
 * ``ABUTRON_FP_QUOTES_V305_*.txt``  rows: alias, broker_symbol, broker_ts, bid, ask
 * ``ABUTRON_FP_BARS_V305_*.txt``    rows: alias, broker_symbol, tf, broker_open_ts, o, h, l, c (M1)
 * ``ABUTRON_FP_BARSX_V307_*.txt``   same row shape (M5/M15/H1/H4)
+* ``ABUTRON_IC_QUOTES_V1.txt`` / ``ABUTRON_IC_BARS_V1.txt`` (IC Markets demo feed,
+  same layout, M5/M15/H1/H4) read by :func:`read_ic_exports`.
 
 Header lines: 1 schema, 2 export id, 3-5 account identity, 6 environment,
 7 written-at (true UTC epoch). Lines 3-5 are skipped and never stored, so no
@@ -20,18 +22,24 @@ import os
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
-from .symbol_map import FP_MARKETS, canonical_for
+from .symbol_map import FP_MARKETS, IC_MARKETS, canonical_for
 
 HEADER_LINES = 7
 QUOTES_GLOB = "ABUTRON_FP_QUOTES_V305_*.txt"
 BARS_GLOB = "ABUTRON_FP_BARS_V305_*.txt"
 BARSX_GLOB = "ABUTRON_FP_BARSX_V307_*.txt"
+IC_QUOTES_GLOB = "ABUTRON_IC_QUOTES_V1.txt"
+IC_BARS_GLOB = "ABUTRON_IC_BARS_V1.txt"
 TIMEFRAMES = ("M1", "M5", "M15", "H1", "H4")
 TF_SECONDS = {"M1": 60, "M5": 300, "M15": 900, "H1": 3600, "H4": 14400}
 
 
 class BrokerFileError(ValueError):
     pass
+
+
+class MissingExport(BrokerFileError):
+    """The expected export file does not exist (yet): not an error for a pending slot."""
 
 
 @dataclass(frozen=True)
@@ -75,9 +83,9 @@ def _read_lines(path: str) -> list[str]:
         return [line.replace("\x00", "").rstrip("\r\n") for line in fh]
 
 
-def _header(lines: list[str], path: str) -> ExportHeader:
-    if len(lines) < HEADER_LINES or not lines[0].startswith("ABUTRON_FP_"):
-        raise BrokerFileError(f"not an ABUTRON_FP export: {os.path.basename(path)}")
+def _header(lines: list[str], path: str, prefix: str = "ABUTRON_FP_") -> ExportHeader:
+    if len(lines) < HEADER_LINES or not lines[0].startswith(prefix):
+        raise BrokerFileError(f"not an {prefix.rstrip('_')} export: {os.path.basename(path)}")
     try:
         written = int(lines[6].strip())
     except ValueError as exc:
@@ -110,11 +118,23 @@ def _offset(quotes_raw: list[tuple[str, int, float, float]], written_utc: int) -
 
 def read_fp_exports(directory: str, broker: str = FP_MARKETS) -> BrokerSnapshot:
     """Parse the newest FP quote/bar exports in ``directory`` (read-only)."""
-    qpath = _pick(directory, QUOTES_GLOB)
+    return _read_exports(directory, broker, "ABUTRON_FP_", QUOTES_GLOB, (("bars_m1", BARS_GLOB), ("bars_x", BARSX_GLOB)),
+                         "no ABUTRON_FP_QUOTES_V305 export found")
+
+
+def read_ic_exports(directory: str, broker: str = IC_MARKETS) -> BrokerSnapshot:
+    """Parse the IC Markets demo feed (ABUTRON_IC_*_V1) written by the read-only EA."""
+    return _read_exports(directory, broker, "ABUTRON_IC_", IC_QUOTES_GLOB, (("bars_ic", IC_BARS_GLOB),),
+                         "no ABUTRON_IC_QUOTES_V1 export found")
+
+
+def _read_exports(directory: str, broker: str, prefix: str, quotes_glob: str,
+                  bar_globs: tuple[tuple[str, str], ...], missing_msg: str) -> BrokerSnapshot:
+    qpath = _pick(directory, quotes_glob)
     if not qpath:
-        raise BrokerFileError("no ABUTRON_FP_QUOTES_V305 export found")
+        raise MissingExport(missing_msg)
     qlines = _read_lines(qpath)
-    qhead = _header(qlines, qpath)
+    qhead = _header(qlines, qpath, prefix)
     raw: list[tuple[str, int, float, float]] = []
     for cols in _rows(qlines):
         if len(cols) < 5:
@@ -133,12 +153,12 @@ def read_fp_exports(directory: str, broker: str = FP_MARKETS) -> BrokerSnapshot:
             unmapped.add(sym)
             continue
         snap.quotes[canon] = Quote(ts - offset, bid, ask)
-    for key, pattern in (("bars_m1", BARS_GLOB), ("bars_x", BARSX_GLOB)):
+    for key, pattern in bar_globs:
         path = _pick(directory, pattern)
         if not path:
             continue
         lines = _read_lines(path)
-        head = _header(lines, path)
+        head = _header(lines, path, prefix)
         snap.sources[key] = {"schema": head.schema, "written_utc": head.written_utc, "file_mtime_utc": head.file_mtime_utc}
         for cols in _rows(lines):
             if len(cols) < 8 or cols[2] not in TF_SECONDS:
