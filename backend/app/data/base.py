@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Protocol
 
 
@@ -17,6 +18,6 @@ class ResearchBundle:
 class ResearchDataProvider(Protocol):
     name: str
 
-    async def get_bundle(self, ticker: str) -> ResearchBundle:
+    async def get_bundle(self, ticker: str, as_of: datetime | None = None) -> ResearchBundle:
         """Return an immutable, point-in-time research bundle."""
         ...

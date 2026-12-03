@@ -44,12 +44,14 @@ export default function App() {
   const [searchOpen, setSearchOpen] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [notificationsOpen, setNotificationsOpen] = useState(false)
+  const [session, setSession] = useState<{ actor: string; role: string; workspace: string } | null>(null)
   const [toast, setToast] = useState('')
   const [risk, setRisk] = useState<RiskSettings>(() => {
     try { return JSON.parse(localStorage.getItem('abutron-risk') ?? 'null') ?? defaultRisk } catch { return defaultRisk }
   })
 
   useEffect(() => { localStorage.setItem('abutron-risk', JSON.stringify(risk)) }, [risk])
+  useEffect(() => { api.session().then(setSession).catch(() => { /* Offline fixture identity remains explicit in settings. */ }) }, [])
   useEffect(() => {
     let active = true
     api.listBacktests().then((records) => {
@@ -111,9 +113,9 @@ export default function App() {
   }
 
   return <div className="app-shell">
-    <Sidebar page={page} onNavigate={navigate} open={mobileNav} onClose={() => setMobileNav(false)} onSettings={() => setSettingsOpen(true)} />
+    <Sidebar page={page} workspace={session?.workspace} actor={session?.actor} role={session?.role} onNavigate={navigate} open={mobileNav} onClose={() => setMobileNav(false)} onSettings={() => setSettingsOpen(true)} />
     <div className="app-main">
-      <Topbar page={page} onRun={() => setRunModal(true)} onSearch={() => setSearchOpen(true)} onMenu={() => setMobileNav(true)} onActivity={() => navigate('activity')} notificationsOpen={notificationsOpen} onNotifications={() => setNotificationsOpen((value) => !value)} />
+      <Topbar page={page} workspace={session?.workspace} onRun={() => setRunModal(true)} onSearch={() => setSearchOpen(true)} onMenu={() => setMobileNav(true)} onActivity={() => navigate('activity')} notificationsOpen={notificationsOpen} onNotifications={() => setNotificationsOpen((value) => !value)} />
       <main>
         {page === 'overview' && <Overview activity={activity} onNavigate={navigate} onStrategy={setSelectedStrategy} onRun={() => setRunModal(true)} />}
         {page === 'research' && <ResearchDesk key={researchTicker} initialTicker={researchTicker} onToast={setToast} />}
@@ -122,7 +124,7 @@ export default function App() {
         {page === 'strategies' && <Strategies onStrategy={setSelectedStrategy} onNew={() => setBacktestModal(true)} onPolicy={() => navigate('backtests')} />}
         {page === 'backtests' && <Backtests lastResult={lastResult} onNew={() => setBacktestModal(true)} onExport={exportCurrent} onReview={setSelectedStrategy} />}
         {page === 'risk' && <RiskGuard settings={risk} onChange={setRisk} onSave={() => setToast('Risk policy save workflow completed')} onDisable={() => { setActivity((items) => [{ id: Date.now(), type: 'risk', title: 'Demo emergency stop workflow completed', detail: 'See Risk Guard and the persistent audit trail for enforcement state', time: 'Now' }, ...items]); setToast('Emergency stop workflow completed') }} onViewLog={() => navigate('activity')} />}
-        {page === 'activity' && <Activity activity={activity} />}
+        {page === 'activity' && <Activity activity={activity} onToast={setToast} />}
       </main>
     </div>
     {selectedStrategy && <StrategyDrawer strategy={selectedStrategy} onClose={() => setSelectedStrategy(null)} onBacktest={() => { setSelectedStrategy(null); setBacktestModal(true) }} onToast={setToast} />}

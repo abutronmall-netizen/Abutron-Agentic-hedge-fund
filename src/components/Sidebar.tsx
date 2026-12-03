@@ -12,15 +12,15 @@ const navItems: { page: Page; label: string; icon: typeof LayoutDashboard; badge
   { page: 'risk', label: 'Risk guard', icon: ShieldCheck },
 ]
 
-export function Sidebar({ page, onNavigate, open, onClose, onSettings }: { page: Page; onNavigate: (page: Page) => void; open: boolean; onClose: () => void; onSettings: () => void }) {
+export function Sidebar({ page, workspace = 'Alpha Lab', actor = 'Local reviewer', role = 'Researcher', onNavigate, open, onClose, onSettings }: { page: Page; workspace?: string; actor?: string; role?: string; onNavigate: (page: Page) => void; open: boolean; onClose: () => void; onSettings: () => void }) {
   return (
     <>
       {open && <button className="sidebar-scrim" onClick={onClose} aria-label="Close navigation" />}
       <aside className={`sidebar ${open ? 'sidebar--open' : ''}`}>
         <div className="sidebar__brand"><Brand /><button className="icon-btn sidebar__close" onClick={onClose} aria-label="Close navigation"><X size={18} /></button></div>
-        <button className="workspace-switch">
-          <span className="workspace-switch__icon">AL</span>
-          <span><strong>Alpha Lab</strong><small>Research workspace</small></span>
+        <button className="workspace-switch" onClick={onSettings} aria-label="Workspace settings">
+          <span className="workspace-switch__icon">{workspace.slice(0, 2).toUpperCase()}</span>
+          <span><strong>{workspace}</strong><small>Research workspace</small></span>
           <ChevronDown size={14} />
         </button>
         <nav className="sidebar__nav" aria-label="Main navigation">
@@ -39,8 +39,8 @@ export function Sidebar({ page, onNavigate, open, onClose, onSettings }: { page:
             <p>Research and demo only.<br />No brokerage connected.</p>
           </div>
           <div className="sidebar-user">
-            <div className="avatar">JD</div>
-            <div><strong>Jordan Davis</strong><span>Researcher</span></div>
+            <div className="avatar">{actor.slice(0, 2).toUpperCase()}</div>
+            <div><strong>{actor}</strong><span>{role}</span></div>
             <ChevronDown size={14} />
           </div>
         </div>

@@ -5,15 +5,15 @@ from sqlalchemy.orm import Session
 from ..audit import append_audit
 from ..models import PaperPosition, RiskPolicy
 from ..schemas import RiskPolicyUpdate
-from .portfolio import NAV_DOLLARS
+from .portfolio import NAV_DOLLARS, _position
 
 
-def get_risk_policy(db: Session) -> RiskPolicy:
-    policy = db.get(RiskPolicy, "default")
+def get_risk_policy(db: Session, workspace: str = "alpha-lab") -> RiskPolicy:
+    policy = db.get(RiskPolicy, workspace)
     if policy is None:
-        policy = RiskPolicy(id="default")
+        policy = RiskPolicy(id=workspace)
         db.add(policy)
-        append_audit(db, "risk.policy_initialized", "system:bootstrap", payload={"demo_only": True})
+        append_audit(db, "risk.policy_initialized", "system:bootstrap", payload={"demo_only": True}, workspace=workspace)
     return policy
 
 
@@ -26,44 +26,45 @@ def serialize_policy(policy: RiskPolicy) -> dict:
     }
 
 
-def update_risk_policy(db: Session, payload: RiskPolicyUpdate, actor: str) -> RiskPolicy:
-    policy = get_risk_policy(db)
+def update_risk_policy(db: Session, payload: RiskPolicyUpdate, actor: str, workspace: str = "alpha-lab") -> RiskPolicy:
+    policy = get_risk_policy(db, workspace)
     for key, value in payload.model_dump().items():
         setattr(policy, key, value)
     policy.demo_only = True
+    policy.require_oos = True
     policy.version += 1
     policy.updated_by = actor
-    append_audit(db, "risk.policy_updated", actor, payload={**payload.model_dump(), "version": policy.version, "demo_only": True})
+    append_audit(db, "risk.policy_updated", actor, payload={**payload.model_dump(), "version": policy.version, "demo_only": True}, workspace=workspace)
     db.commit()
     return policy
 
 
-def emergency_stop(db: Session, actor: str) -> RiskPolicy:
-    policy = get_risk_policy(db)
+def emergency_stop(db: Session, actor: str, workspace: str = "alpha-lab") -> RiskPolicy:
+    policy = get_risk_policy(db, workspace)
     liquidated = []
     if not policy.strategies_paused:
-        for position in db.query(PaperPosition).filter(PaperPosition.symbol != "CASH").all():
+        for position in db.query(PaperPosition).filter(PaperPosition.workspace == workspace, PaperPosition.symbol != "CASH").all():
             if position.quantity:
                 liquidated.append({"symbol": position.symbol, "quantity": position.quantity, "reference_price": position.reference_price})
                 position.quantity = 0
-        cash = db.get(PaperPosition, "CASH")
+        cash = _position(db, workspace, "CASH")
         if cash:
             cash.quantity = NAV_DOLLARS
             cash.average_price = 1
         policy.strategies_paused = True
         policy.version += 1
         policy.updated_by = actor
-        append_audit(db, "risk.emergency_stop", actor, payload={"liquidated": liquidated, "paper_only": True, "external_order_sent": False})
+        append_audit(db, "risk.emergency_stop", actor, payload={"liquidated": liquidated, "paper_only": True, "external_order_sent": False}, workspace=workspace)
         db.commit()
     return policy
 
 
-def resume_demo(db: Session, actor: str) -> RiskPolicy:
-    policy = get_risk_policy(db)
+def resume_demo(db: Session, actor: str, workspace: str = "alpha-lab") -> RiskPolicy:
+    policy = get_risk_policy(db, workspace)
     if policy.strategies_paused:
         policy.strategies_paused = False
         policy.version += 1
         policy.updated_by = actor
-        append_audit(db, "risk.demo_resumed", actor, payload={"note": "New order intents re-enabled; liquidated positions are not restored"})
+        append_audit(db, "risk.demo_resumed", actor, payload={"note": "New order intents re-enabled; liquidated positions are not restored"}, workspace=workspace)
         db.commit()
     return policy

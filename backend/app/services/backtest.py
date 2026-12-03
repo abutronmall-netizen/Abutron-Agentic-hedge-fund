@@ -107,9 +107,9 @@ def run_backtest(config: BacktestCreate, policy: RiskPolicy | None = None) -> di
     }
 
 
-def save_backtest(db: Session, config: BacktestCreate, actor: str) -> BacktestRecord:
-    result = run_backtest(config, db.get(RiskPolicy, "default"))
-    record = BacktestRecord(id=f"bt_{uuid4().hex[:16]}", name=config.name, config=config.model_dump(), result=result)
+def save_backtest(db: Session, config: BacktestCreate, actor: str, workspace: str = "alpha-lab") -> BacktestRecord:
+    result = run_backtest(config, db.get(RiskPolicy, workspace))
+    record = BacktestRecord(id=f"bt_{uuid4().hex[:16]}", workspace=workspace, name=config.name, config=config.model_dump(), result=result)
     db.add(record)
     append_audit(db, "backtest.completed", actor, record.id, {"passed": result["passed"], "seed": config.seed, "synthetic": True})
     db.commit()

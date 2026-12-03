@@ -13,6 +13,7 @@ export function mapSources(run: ApiResearchRun): ResearchSource[] {
   return run.sources.map((source) => ({
     id: source.source_key, title: source.title, type: source.source_type.toUpperCase(), date: source.published_at,
     locator: source.locator, excerpt: source.excerpt, url: source.url ?? undefined, contentHash: source.content_hash,
+    validTime: source.valid_time, recordedAt: source.recorded_at, cacheStatus: typeof source.source_metadata.cache === 'string' ? source.source_metadata.cache : undefined,
   }))
 }
 
@@ -40,7 +41,8 @@ export function mapRunToReport(run: ApiResearchRun): CompanyReport {
     price: 0, change: 0, stance: 'Needs review', conviction: 0, summary: 'Bounded specialist research is being assembled from the sealed evidence bundle.',
     metrics: [], bull: [], bear: [], sources: [],
   }
-  const metrics = isSimulated && fixture ? fixture.metrics : [
+  const sealedMetrics = Array.isArray(report.metrics) ? report.metrics.filter((item): item is { label: string; value: string; note: string } => Boolean(item && typeof item === 'object' && typeof (item as Record<string, unknown>).label === 'string' && typeof (item as Record<string, unknown>).value === 'string')).map((item) => ({ label: item.label, value: item.value, note: typeof item.note === 'string' ? item.note : '' })) : []
+  const metrics = isSimulated && fixture ? fixture.metrics : sealedMetrics.length ? sealedMetrics : [
     { label: 'LATEST CLOSE', value: `$${numberValue(report.price).toFixed(2)}`, note: 'Stooq · point-in-time snapshot' },
     { label: 'MOMENTUM', value: `${numberValue(stats.momentum_6m) >= 0 ? '+' : ''}${(numberValue(stats.momentum_6m) * 100).toFixed(1)}%`, note: '126-session price change' },
     { label: 'REALIZED VOL', value: `${(numberValue(stats.realized_vol_annual) * 100).toFixed(1)}%`, note: 'Annualized daily returns' },

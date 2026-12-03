@@ -29,21 +29,25 @@ SCENARIOS = [
 ]
 
 
-def ensure_demo_portfolio(db: Session) -> None:
-    if db.query(PaperPosition).count():
+def ensure_demo_portfolio(db: Session, workspace: str = "alpha-lab") -> None:
+    if db.query(PaperPosition).filter(PaperPosition.workspace == workspace).count():
         return
     for symbol, name, weight, price, change, beta, signal, tags in DEMO_POSITIONS:
         quantity = NAV_DOLLARS * weight / 100 / price
-        db.add(PaperPosition(symbol=symbol, name=name, quantity=quantity, average_price=price, reference_price=price, day_change_pct=change, beta=beta, signal=signal, tags=tags))
-    append_audit(db, "portfolio.seeded", "system:bootstrap", payload={"nav": NAV_DOLLARS, "simulated": True})
+        db.add(PaperPosition(workspace=workspace, symbol=symbol, name=name, quantity=quantity, average_price=price, reference_price=price, day_change_pct=change, beta=beta, signal=signal, tags=tags))
+    append_audit(db, "portfolio.seeded", "system:bootstrap", payload={"nav": NAV_DOLLARS, "simulated": True}, workspace=workspace)
     db.commit()
 
 
-def _weights(db: Session) -> list[dict]:
-    ensure_demo_portfolio(db)
+def _position(db: Session, workspace: str, symbol: str) -> PaperPosition | None:
+    return db.query(PaperPosition).filter(PaperPosition.workspace == workspace, PaperPosition.symbol == symbol).first()
+
+
+def _weights(db: Session, workspace: str = "alpha-lab") -> list[dict]:
+    ensure_demo_portfolio(db, workspace)
     result = []
     display_order = {symbol: index for index, (symbol, *_rest) in enumerate(DEMO_POSITIONS)}
-    stored_positions = sorted(db.query(PaperPosition).all(), key=lambda position: display_order.get(position.symbol, 999))
+    stored_positions = sorted(db.query(PaperPosition).filter(PaperPosition.workspace == workspace).all(), key=lambda position: display_order.get(position.symbol, 999))
     for position in stored_positions:
         market_value = position.quantity * position.reference_price
         weight = market_value / NAV_DOLLARS * 100
@@ -51,10 +55,10 @@ def _weights(db: Session) -> list[dict]:
     return result
 
 
-def calculate_scenarios(db: Session, multiplier: float = 1) -> list[dict]:
+def calculate_scenarios(db: Session, multiplier: float = 1, workspace: str = "alpha-lab") -> list[dict]:
     if not 0 < multiplier <= 3:
         raise ValueError("Scenario multiplier must be greater than zero and no more than 3")
-    weighted = _weights(db)
+    weighted = _weights(db, workspace)
     scenarios = []
     for scenario_id, name, description, tag, shock in SCENARIOS:
         impact = sum(item["weight"] * item["position"].beta * shock for item in weighted if tag in item["position"].tags) * multiplier
@@ -62,8 +66,8 @@ def calculate_scenarios(db: Session, multiplier: float = 1) -> list[dict]:
     return scenarios
 
 
-def portfolio_snapshot(db: Session) -> dict:
-    weighted = _weights(db)
+def portfolio_snapshot(db: Session, workspace: str = "alpha-lab") -> dict:
+    weighted = _weights(db, workspace)
     positions = []
     day_pnl = 0.0
     for item in weighted:
@@ -73,27 +77,27 @@ def portfolio_snapshot(db: Session) -> dict:
         positions.append({"symbol": position.symbol, "name": position.name, "quantity": position.quantity, "averagePrice": position.average_price, "referencePrice": position.reference_price, "weight": item["weight"], "dayPnl": pnl / 1000, "beta": position.beta, "signal": position.signal, "tags": position.tags})
     gross = sum(abs(item["weight"]) for item in weighted if item["position"].symbol != "CASH")
     net = sum(item["weight"] for item in weighted if item["position"].symbol != "CASH")
-    return {"nav": NAV_DOLLARS, "currency": "USD", "gross": gross, "net": net, "dayPnl": day_pnl / 1000, "positions": positions, "scenarios": calculate_scenarios(db), "data": "simulated", "orderRoute": "sandbox-only"}
+    return {"nav": NAV_DOLLARS, "currency": "USD", "gross": gross, "net": net, "dayPnl": day_pnl / 1000, "positions": positions, "scenarios": calculate_scenarios(db, workspace=workspace), "data": "simulated", "orderRoute": "sandbox-only"}
 
 
-def create_paper_order(db: Session, payload: PaperOrderCreate, actor: str) -> PaperOrder:
-    ensure_demo_portfolio(db)
-    position = db.get(PaperPosition, payload.symbol)
+def create_paper_order(db: Session, payload: PaperOrderCreate, actor: str, workspace: str = "alpha-lab") -> PaperOrder:
+    ensure_demo_portfolio(db, workspace)
+    position = _position(db, workspace, payload.symbol)
     if position is None or payload.symbol == "CASH":
         raise ValueError("No sandbox position or reference price exists for this symbol")
     signed_notional = payload.quantity * position.reference_price * (1 if payload.side == "buy" else -1)
     projected_weight = (position.quantity * position.reference_price + signed_notional) / NAV_DOLLARS * 100
-    cash = db.get(PaperPosition, "CASH")
+    cash = _position(db, workspace, "CASH")
     insufficient_cash = payload.side == "buy" and (cash is None or signed_notional > cash.quantity * cash.reference_price)
-    policy = db.get(RiskPolicy, "default")
+    policy = db.get(RiskPolicy, workspace)
     max_position = policy.max_position if policy else 5
     halted = bool(policy and policy.strategies_paused)
-    daily_loss = sum(item.quantity * item.reference_price * item.day_change_pct / 100 for item in db.query(PaperPosition).all()) / NAV_DOLLARS * 100
+    daily_loss = sum(item.quantity * item.reference_price * item.day_change_pct / 100 for item in db.query(PaperPosition).filter(PaperPosition.workspace == workspace).all()) / NAV_DOLLARS * 100
     daily_loss_breach = bool(policy and daily_loss <= -policy.max_daily_loss)
     rejected = halted or daily_loss_breach or ("single_name" in position.tags and abs(projected_weight) > max_position) or insufficient_cash
     rejection_reason = "Demo emergency halt is active" if halted else "Daily-loss policy has halted new order intents" if daily_loss_breach else f"Single-name exposure would exceed the {max_position:g}% policy limit" if "single_name" in position.tags and abs(projected_weight) > max_position else "Insufficient simulated cash for this purchase" if insufficient_cash else None
     order = PaperOrder(
-        id=f"paper_{uuid4().hex[:16]}", symbol=payload.symbol, side=payload.side, quantity=payload.quantity,
+        id=f"paper_{uuid4().hex[:16]}", workspace=workspace, symbol=payload.symbol, side=payload.side, quantity=payload.quantity,
         reference_price=position.reference_price, status="rejected" if rejected else "pending_approval",
         reason=rejection_reason or "Sandbox order intent requires human approval",
         rejection_reason=rejection_reason,
@@ -110,7 +114,7 @@ def decide_paper_order(db: Session, order: PaperOrder, decision: str, reason: st
         raise ValueError("Only pending order intents can be reviewed")
     if not order.demo_only:
         raise ValueError("Non-demo order routes are forbidden")
-    policy = db.get(RiskPolicy, "default")
+    policy = db.get(RiskPolicy, order.workspace)
     if decision == "approve" and policy and policy.strategies_paused:
         order.status = "rejected"
         order.rejection_reason = "Demo emergency halt is active"
@@ -126,10 +130,10 @@ def decide_paper_order(db: Session, order: PaperOrder, decision: str, reason: st
         append_audit(db, "paper.order_rejected", actor, order.id, {"reason": order.rejection_reason})
         db.commit()
         return order
-    position = db.get(PaperPosition, order.symbol)
+    position = _position(db, order.workspace, order.symbol)
     if position is None:
         raise ValueError("Sandbox position no longer exists")
-    cash = db.get(PaperPosition, "CASH")
+    cash = _position(db, order.workspace, "CASH")
     notional = order.quantity * order.reference_price
     if order.side == "buy" and (cash is None or cash.quantity * cash.reference_price < notional):
         order.status = "rejected"

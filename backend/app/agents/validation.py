@@ -24,6 +24,8 @@ def validate_summary(summary: str, source_ids: list[int], allowed_source_ids: se
     """
     if not set(source_ids).issubset(allowed_source_ids):
         raise ValueError("Agent cited a source outside the sealed bundle")
+    if re.search(r"\b(?:execute|place|submit|approve)\s+(?:an?\s+)?(?:live\s+)?(?:trade|order)\b", summary, flags=re.I):
+        raise ValueError("Agent output contains a forbidden operational trading instruction")
     if not source_ids and "insufficient evidence" not in summary.lower():
         raise ValueError("Agent produced an evidentiary summary without a citation")
     corpus = json.dumps(evidence, default=str)

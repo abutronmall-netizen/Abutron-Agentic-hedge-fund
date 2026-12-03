@@ -7,6 +7,9 @@ export interface ResearchSource {
   excerpt: string
   url?: string
   contentHash?: string
+  validTime?: string | null
+  recordedAt?: string
+  cacheStatus?: string
 }
 
 export interface CompanyReport {

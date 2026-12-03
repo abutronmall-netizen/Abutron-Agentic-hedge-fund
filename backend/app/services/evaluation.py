@@ -54,8 +54,11 @@ async def run_offline_evaluation() -> dict:
         return "Seed reproducibility, one-session lag metadata, and transaction-cost sensitivity verified"
 
     await check("deterministic_backtest_evaluation", reproducibility)
+    from .adversarial import run_adversarial_evaluation
+    adversarial = await run_adversarial_evaluation()
+    checks.extend({"name": f"adversarial:{case['id']}", "passed": case["passed"], "detail": case["detail"]} for case in adversarial["checks"])
     return {
-        "suite": "offline-research-v1", "generated_at": datetime.now(timezone.utc).isoformat(),
-        "passed": all(check["passed"] for check in checks), "checks": checks,
-        "scope": "Deterministic fixtures and synthetic data only; this is not a live-model quality or investment-performance evaluation.",
+        "suite": "offline-research-v2", "generated_at": datetime.now(timezone.utc).isoformat(),
+        "passed": all(check["passed"] for check in checks) and adversarial["passed"], "checks": checks, "adversarialSuite": adversarial["suite"],
+        "scope": "Deterministic fixtures, synthetic data, isolated recovery tests, and mocked failure transport only; this is not a live-model quality or investment-performance evaluation.",
     }

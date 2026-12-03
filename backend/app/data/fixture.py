@@ -59,7 +59,9 @@ def _sources(ticker: str) -> list[dict]:
 class FixtureDataProvider:
     name = "fixture"
 
-    async def get_bundle(self, ticker: str) -> ResearchBundle:
+    async def get_bundle(self, ticker: str, as_of=None) -> ResearchBundle:
+        if as_of is not None:
+            raise ValueError("Illustrative fixtures do not support historical as-of research; use the public provider")
         if ticker not in PROFILES:
             raise ValueError(f"No fixture research bundle is available for {ticker}. Choose NVDA, MSFT, or AVGO.")
         report = copy.deepcopy(PROFILES[ticker])

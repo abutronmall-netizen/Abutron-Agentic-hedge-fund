@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
-import { Check, CheckCircle2, ChevronDown, Download, Info, ShieldCheck, Sparkles, WifiOff, XCircle } from 'lucide-react'
+import { Check, CheckCircle2, ChevronDown, CloudUpload, Download, Info, ShieldCheck, Sparkles, WifiOff, XCircle } from 'lucide-react'
 import type { ActivityItem } from '../types'
 import { api, type ApiAuditEvent } from '../api'
 
@@ -10,11 +10,12 @@ function eventType(event: ApiAuditEvent): ActivityItem['type'] {
   return 'info'
 }
 
-export function Activity({ activity }: { activity: ActivityItem[] }) {
+export function Activity({ activity, onToast = () => undefined }: { activity: ActivityItem[]; onToast?: (message: string) => void }) {
   const [filter, setFilter] = useState('all')
   const [serverEvents, setServerEvents] = useState<ApiAuditEvent[] | null>(null)
   const [chainValid, setChainValid] = useState<boolean | null>(null)
   const [error, setError] = useState('')
+  const [exportBusy, setExportBusy] = useState(false)
 
   useEffect(() => {
     let active = true
@@ -47,7 +48,16 @@ export function Activity({ activity }: { activity: ActivityItem[] }) {
     URL.revokeObjectURL(url)
   }
 
-  return <div className="page-content"><div className="page-heading"><div><div className="eyebrow"><span /> AUDIT TRAIL</div><h1>Nothing happens in the dark.</h1><p>A timestamped record of agent decisions, risk interventions, and data checks.</p></div><button className="button button--secondary heading-action" onClick={exportAudit}><Download size={14} />Export audit log</button></div>
+  const exportExternal = async () => {
+    setExportBusy(true)
+    setError('')
+    try {
+      const result = await api.exportAudit()
+      onToast(`External audit export ${result.id} delivered to ${result.location}`)
+    } catch (reason) { setError(`External audit export was not delivered: ${(reason as Error).message}`) } finally { setExportBusy(false) }
+  }
+
+  return <div className="page-content"><div className="page-heading"><div><div className="eyebrow"><span /> AUDIT TRAIL</div><h1>Nothing happens in the dark.</h1><p>A timestamped record of agent decisions, risk interventions, and data checks.</p></div><div className="page-heading-actions"><button className="button button--secondary heading-action" disabled={exportBusy || !serverEvents} onClick={() => void exportExternal()}><CloudUpload size={14} />{exportBusy ? 'Exporting…' : 'Export to S3'}</button><button className="button button--secondary heading-action" onClick={exportAudit}><Download size={14} />Export audit log</button></div></div>
     <div className={`backend-notice backend-notice--${serverEvents ? 'online' : 'offline'}`}><span>{serverEvents ? <ShieldCheck size={13} /> : <WifiOff size={13} />}{serverEvents ? `${serverEvents.length} persistent events · ${chainValid === true ? 'hash chain verified' : chainValid === false ? 'chain verification failed' : 'verification requires admin access'}` : 'Offline illustrative event history'}</span><small>Export separates persistent and local events</small></div>
     {error && <div className="inline-error"><Info size={15} />{error}</div>}
     <div className="activity-layout"><section className="card full-activity-card"><div className="ledger-toolbar"><div><div className="card-title">Research & control events</div><p>Newest first · Persistent timestamps normalized to UTC by the API</p></div><div className="activity-filter"><select aria-label="Filter event types" value={filter} onChange={(event) => setFilter(event.target.value)}><option value="all">All event types</option><option value="success">Completions</option><option value="reject">Rejections & failures</option><option value="risk">Risk & paper orders</option><option value="info">System events</option></select><ChevronDown size={13} /></div></div><div className="full-activity-list">{visibleActivity.map((item) => {

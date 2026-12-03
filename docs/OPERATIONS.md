@@ -14,15 +14,15 @@ The UI must not be used to infer which mode produced a result without checking t
 ## 2. Production checklist
 
 1. Use PostgreSQL; SQLite is a development/test convenience.
-2. Set `ENVIRONMENT=production`, `AUTO_CREATE_SCHEMA=false`, and two different strong API keys. Startup fails if they are absent or equal.
+2. Set `ENVIRONMENT=production` and `AUTO_CREATE_SCHEMA=false`. Configure either OIDC (`AUTH_MODE=oidc`, issuer and JWKS URL) or two different strong API keys. Startup fails if the selected production authentication configuration is incomplete.
 3. Set a URL-safe `POSTGRES_PASSWORD`, or URL-encode it before embedding it in `DATABASE_URL`.
 4. Run `alembic upgrade head` before starting the API. The supplied Docker command does this automatically.
 5. Put the service behind TLS, restrict network access to PostgreSQL, and use an organization-approved secret manager.
-6. Do not put secrets in `VITE_*` variables. They become public frontend assets. Enter a key through Workspace Settings for a browser session, or place an approved identity proxy in front of the app.
+6. Do not put secrets in `VITE_*` variables. They become public frontend assets. Enter a key or short-lived OIDC bearer token through Workspace Settings for a browser session, or place an approved identity/PKCE flow in front of the app. The built-in UI does not perform an OIDC redirect flow.
 7. Set an identifiable SEC user agent before enabling `DATA_PROVIDER=public`.
 8. Configure real model token prices before relying on cost budgets. Keep model credentials server-side.
-9. Run one scheduler-enabled API replica unless a distributed scheduler lock is added.
-10. Back up PostgreSQL and test restoration. Audit hashes do not replace backups or WORM storage.
+9. Keep scheduler execution on one replica as an operational safeguard even though PostgreSQL advisory/SQLite database locks and duplicate checks are implemented. Durable jobs use bounded leases and PostgreSQL `SKIP LOCKED`.
+10. Back up PostgreSQL and test restoration. Audit hashes do not replace backups or WORM storage. If external audit export is enabled, configure and independently verify the S3 bucket policy/Object Lock; application retention metadata is not enforcement.
 11. Scrape `/metrics` only on an approved observability network. Add authentication at the proxy if required by policy.
 12. Keep live brokerage credentials out of the environment. There is no supported live-order configuration.
 
@@ -40,7 +40,7 @@ PostgreSQL is private to the Compose network. The named volume is `postgres_data
 
 ### CI/CD
 
-`.github/workflows/ci.yml` runs frontend tests/build/audit, backend lint/tests/evaluation, a fresh migration, and a Docker image build. `.github/workflows/deploy.yml` publishes a SHA-tagged image to `ghcr.io/<owner>/abutron-research-os` on `main` or manual dispatch. Publishing an image is the CD artifact; target-host deployment remains environment-specific and must be connected by the operator.
+`.github/workflows/ci.yml` runs frontend tests/build/audit, backend lint/tests/evaluation, fresh SQLite and PostgreSQL migrations, a PostgreSQL API test pass, a Docker image build, and a Compose health smoke test. `.github/workflows/deploy.yml` publishes a SHA-tagged image to `ghcr.io/<owner>/abutron-research-os` on `main` or manual dispatch. Publishing an image is the CD artifact; target-host deployment remains environment-specific and must be connected by the operator.
 
 ### Image promotion
 
@@ -70,9 +70,11 @@ Recommended alerts:
 
 Provider payloads and model keys are not included in request logs. Source excerpts and agent summaries are persisted research data and must inherit the deployment's data-retention policy.
 
-## 5. Run recovery
+## 5. Durable jobs and run recovery
 
-On API startup, queued/running runs from the prior process are marked `failed` with an explicit interruption message. Their unfinished agent outputs also fail; no result is inferred. Start a new run after resolving the interruption.
+Research starts return `202 Accepted` with a persisted run/job. With `JOB_INLINE_EXECUTION=false` and `WORKER_ENABLED=true`, the background worker claims queued jobs, heartbeats the lease, and records attempts/errors. PostgreSQL uses `SKIP LOCKED`; do not run unbounded worker replicas without capacity and provider-rate planning.
+
+User cancellation remains cancelled. On graceful worker shutdown, unfinished work is requeued with prior partial evidence/outputs discarded. Startup recovery leaves a healthy active lease alone, requeues stale/interrupted work within the retry ceiling, and fails jobs that exhausted recovery attempts. A stale lock does not permit old partial output to become a completed result. Inspect `GET /api/v1/jobs` as admin, the run error, tool traces, and audit events.
 
 A run can fail closed for:
 
@@ -92,7 +94,7 @@ An admin can call:
 curl -H "X-API-Key: $ABUTRON_ADMIN_KEY" http://localhost:8000/api/v1/audit/verify
 ```
 
-The chain covers event type, actor, run ID, payload, previous hash, and canonical timestamp. Writes are serialized; PostgreSQL also uses an advisory transaction lock. Migrations install update/delete triggers, and the ORM rejects audit mutation.
+The chain covers event type, workspace, actor, run ID, payload, previous hash, hash version, and canonical timestamp. New events use workspace-bound hash v2; migrated legacy v1 events remain verifiable. Writes are serialized; PostgreSQL also uses an advisory transaction lock. Migrations install update/delete triggers, and the ORM rejects audit mutation. Downgrading a chain containing v2 events is refused because it would invalidate hash semantics.
 
 If verification fails:
 
@@ -102,11 +104,17 @@ If verification fails:
 4. Restore from a known-good backup only under the organization's incident process.
 5. Record the incident separately. Hash chaining is tamper evidence, not proof of actor identity or a substitute for external WORM retention.
 
+### External audit exports
+
+`POST /api/v1/audit/exports` is admin-only. It verifies the chain, exports only the caller's workspace, uploads canonical JSON with SHA-256/event-count/chain-head metadata to the configured S3 bucket, and persists an export record. The endpoint refuses unconfigured local-only delivery and refuses a broken chain. The Activity page's browser JSON download is explicitly a separate local action.
+
+Before relying on exports for retention, verify bucket ownership, encryption, credentials, region/endpoint, network policy, versioning/Object Lock, retention, and restore procedures. `AUDIT_EXPORT_RETENTION_DAYS` is included as manifest metadata and does not configure S3 Object Lock. Signed notification webhooks are a separate integration and likewise require endpoint/secret verification.
+
 ## 7. Risk policy and paper-order safety
 
 `GET /api/v1/risk/policy` is researcher-readable. `PUT /risk/policy`, `POST /risk/emergency-stop`, and `POST /risk/resume` require admin. Policy changes affect new backtests and order intents; unseen-data validation and demo-only routing cannot be disabled. Emergency stop liquidates internal positions at reference prices, moves the book to cash, and blocks new intents. Resume does not restore liquidated positions.
 
-Order intents and research approvals are separate workflows. Only `workspace-admin` can approve a paper intent. Policy checks cover single-name exposure and simulated cash. Approval fills against the stored reference price, updates the internal position and cash, and records `external_order_sent: false`.
+Order intents and research approvals are separate workflows. Only admin identities can approve a paper intent; research briefs can be approved by approver/admin, and risk-policy changes remain admin-only. Policy checks cover single-name exposure and simulated cash. Approval fills against the stored reference price, updates the internal position and cash, and records `external_order_sent: false`.
 
 There is no broker adapter, FIX session, webhook, live OMS route, or credential path. Adding one requires a new security review, explicit product scope, and code changes; setting an environment variable cannot enable live trading.
 
@@ -115,10 +123,13 @@ There is no broker adapter, FIX session, webhook, live OMS route, or credential 
 - **Persistent API online**: API requests use the same origin; Vite proxies them in development.
 - **Offline fixture**: backend unreachable. Only local illustrative behavior is available.
 - **401**: enter the correct session API key in Workspace Settings and reload the run view.
-- **403 on order approval or audit verification**: an admin key is required.
+- **403 on order approval or audit verification**: an admin identity is required. Brief approval requires approver/admin; task updates require assignee/admin.
+- **OIDC 401/403**: validate issuer, audience, JWKS reachability, token expiry, workspace allowlist, and recognized role groups. Do not substitute demo headers for signed claims.
 - **Local-only backtest**: API persistence failed and the browser engine produced the result. It is not a server record.
 - **Public source unavailable**: inspect the original link/provider error. No synthetic source is silently substituted.
+- **Stale cached evidence**: the provider failed and a previously recorded response is within the configured stale-if-error window. It is labeled stale; investigate provider health rather than treating it as current.
+- **Historical cutoff**: SEC facts/filings and FRED observations are filtered by the requested UTC cutoff and reporting/fiscal period. Public retrieval is not a complete bitemporal archive; revisions, Stooq adjustment vintage, unavailable history, and missing sentiment remain disclosed limitations.
 
 ## 9. Verification boundaries in this workspace
 
-The local sandbox could run SQLite, mocked provider/model transports, frontend/backend tests, evaluation, Alembic migration, and Chromium workflows. It could not reach SEC/Stooq/FRED, call a hosted model, run Docker, or start a real PostgreSQL server. Treat those four deployment-specific paths as implemented but requiring environment verification before production use.
+The local sandbox ran SQLite, fresh/legacy Alembic migrations, 44 backend tests, 13 frontend tests, production build, offline/adversarial evaluation, mocked provider/OIDC/webhook/S3/model transports, and 21 Chromium workflow checks. It could not reach SEC/Stooq/FRED, call a hosted model, run a live canary, run Docker, or start a real PostgreSQL server. CI is configured for PostgreSQL and Compose verification; inspect its result for the exact commit before promotion. External identity, notification, S3 retention, public-data/model quality, investment performance, and live trading are not established by these local checks. Live trading remains unimplemented and locked.

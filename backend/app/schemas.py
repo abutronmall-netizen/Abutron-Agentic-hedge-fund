@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -10,6 +10,17 @@ from pydantic.alias_generators import to_camel
 class ResearchRunCreate(BaseModel):
     ticker: str = Field(min_length=1, max_length=16)
     objective: str = Field(default="Full company analysis", max_length=1000)
+    as_of: datetime | None = None
+
+    @field_validator("as_of")
+    @classmethod
+    def validate_as_of(cls, value: datetime | None) -> datetime | None:
+        if value is None:
+            return None
+        normalized = value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+        if normalized > datetime.now(timezone.utc):
+            raise ValueError("Research as-of time cannot be in the future")
+        return normalized
 
     @field_validator("ticker")
     @classmethod
@@ -32,6 +43,8 @@ class SourceOut(BaseModel):
     url: str | None
     content_hash: str
     source_metadata: dict
+    valid_time: datetime | None
+    recorded_at: datetime
 
 
 class AgentOutputOut(BaseModel):
@@ -54,6 +67,9 @@ class ResearchRunOut(BaseModel):
     id: str
     ticker: str
     objective: str
+    workspace: str
+    created_by: str
+    as_of: datetime | None
     status: str
     provider: str
     model: str
@@ -97,6 +113,28 @@ class PaperOrderCreate(BaseModel):
 class PaperOrderDecision(BaseModel):
     decision: Literal["approve", "reject"]
     reason: str = Field(default="", max_length=1000)
+
+
+class RunComparisonCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=160)
+    left_run_id: str = Field(min_length=1, max_length=40)
+    right_run_id: str = Field(min_length=1, max_length=40)
+
+
+class CommentCreate(BaseModel):
+    body: str = Field(min_length=1, max_length=5000)
+
+
+class ReviewTaskCreate(BaseModel):
+    title: str = Field(min_length=1, max_length=240)
+    description: str = Field(default="", max_length=5000)
+    assignee: str = Field(min_length=1, max_length=120)
+    priority: Literal["low", "normal", "high", "urgent"] = "normal"
+    due_date: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+
+
+class ReviewTaskUpdate(BaseModel):
+    status: Literal["open", "in_progress", "blocked", "done"]
 
 
 class RiskPolicyUpdate(BaseModel):

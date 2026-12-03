@@ -10,19 +10,23 @@ A research-first investment workspace with a React/TypeScript frontend and a per
 
 - Six specialist workstreams: fundamental, macro, technical, sentiment, risk, and quant.
 - Persistent runs, sources, agent outputs, tool traces, token usage, model cost, approvals, and audit events.
-- Sequential bounded orchestration with per-agent and overall timeouts, active-run limits, per-agent and per-run cost ceilings, cancellation, and restart recovery.
+- Durable queued jobs with bounded retries, lease heartbeats, cancellation, crash/stale-lock recovery, and shutdown requeueing. PostgreSQL claims use `SKIP LOCKED`; healthy leases are not reset by another process starting.
+- Sequential bounded orchestration with per-agent and overall timeouts, active-run limits, per-agent/per-run/workspace cost ceilings, and cancellation.
 - Two agent providers:
   - `deterministic`: offline reference output, explicitly not represented as an LLM.
   - `openai`: an OpenAI-compatible `/chat/completions` client for a configured local or hosted model.
 - Strict structured-output parsing, source-ID allowlists, numeric-claim checks, confidence bounds, and read-only tool traces.
 - Custom ticker and research objective ticket. Public mode accepts SEC-mapped tickers; fixture mode is limited to NVDA, MSFT, and AVGO.
-- Original-source links, content hashes, persisted human approval/change requests, and actual run-artifact export.
+- Original-source links, content hashes, persisted human approval/change requests, JSON run artifacts, and authenticated investment-committee PDF packs.
+- Workspace-scoped analyst comments, assigned review tasks with status/priority, saved run comparisons, and persistent notification/read state.
 
 ### Point-in-time evidence providers
 
 - `fixture`: sealed, hashed, explicitly illustrative company evidence.
 - `public`: read-only SEC issuer mappings, company facts and filings, Stooq daily prices, and FRED DGS10 observations.
 - Provider responses are reduced to bounded excerpts, hashed, timestamped, and attached to a snapshot ID. Agents receive only that sealed bundle.
+- Persistent provider caching, bounded retries/backoff, fresh/stale labels, and explicit stale-if-error behavior; stale data is never presented as fresh.
+- Optional UTC evidence cutoff with published/valid/recorded provenance, fiscal-period filtering, and revision/adjustment-vintage warnings. Missing historical values remain unavailable rather than being backfilled from later evidence.
 - Public mode requires an identifiable `PUBLIC_DATA_USER_AGENT` and fails visibly when evidence is unavailable. It does not invent sentiment when no news/transcript source exists.
 
 Public mode is a current retrieval snapshot, **not** a real-time feed or a bitemporal historical database. SEC revisions, Stooq adjustments, vendor availability, rate limits, and source licensing still require production review.
@@ -51,11 +55,13 @@ The engine does not optimize parameters on the holdout. Repeated manual tuning o
 
 - Persistent risk policy controlling backtest Sharpe/drawdown gates, single-name order limits, daily-loss order blocking, and optional 2× turnover-cost validation.
 - Admin-only emergency stop that liquidates only internal paper positions, moves the demo book to cash, and blocks new intents until explicit resume; liquidations are not silently restored.
-- Optional researcher/admin `X-API-Key` authentication with distinct permissions. Production requires two different keys.
-- Browser session key entry in Workspace Settings; keys are stored in `sessionStorage`, not localStorage or source code.
-- Append-only SHA-256 audit chain, serialized writes, PostgreSQL advisory locking, ORM mutation guards, and SQLite/PostgreSQL update/delete triggers in migrated deployments.
+- OIDC bearer authentication using issuer/audience/signature/expiry validation, workspace allowlists, and highest-recognized-role group mapping; development-only demo identities and researcher/admin API-key compatibility remain available.
+- Workspace isolation across research, collaboration, backtests, policies, positions, orders, notifications, jobs, and audit exports. Persistent atomic rate limits cover reads, writes, and research starts.
+- Browser-session API key, OIDC bearer token, and demo workspace entry in Workspace Settings; credentials are stored in `sessionStorage`, not localStorage or source code. The UI does not implement an OIDC redirect/PKCE client.
+- Workspace-bound SHA-256 audit hash v2 with legacy-v1 verification, serialized writes, PostgreSQL advisory locking, ORM mutation guards, and SQLite/PostgreSQL update/delete triggers in migrated deployments.
+- Optional signed notification webhooks (`X-Abutron-Signature-256`) with persistent attempts/backoff and optional S3 audit export with SHA-256, event count, and chain-head manifest. Unconfigured external delivery fails visibly; local download is labeled separately.
 - Source-hash verification whenever a run is serialized.
-- Configurable nightly UTC scheduler with duplicate-run checks for the configured coverage.
+- Configurable nightly UTC scheduler with duplicate-run checks and a database/advisory scheduler lock.
 - Structured JSON request logs, request IDs, security headers, and Prometheus metrics at `/metrics`.
 - Alembic migrations, PostgreSQL Compose deployment, non-root Docker runtime, health checks, CI, and GHCR image publishing.
 - Responsive React workspace with explicit online/offline/fixture labels and no silent real-data substitution.
@@ -108,7 +114,25 @@ ABUTRON_ADMIN_KEY=use-another-long-secret
 AUTO_CREATE_SCHEMA=false
 ```
 
-The container runs `alembic upgrade head` before Uvicorn starts. Keep one scheduler-enabled API replica unless you add a distributed scheduler lock. Put the API behind TLS and an organization-approved identity/network layer before exposing it to users.
+The container runs `alembic upgrade head` before Uvicorn starts. Durable jobs run in the API worker by default (`WORKER_ENABLED=true`, `JOB_INLINE_EXECUTION=false`). Keep scheduler execution on one replica as an operational safeguard even though a database lock is present; run migrations as one controlled job. Put the API behind TLS and an organization-approved identity/network layer before exposing it to users.
+
+## Authentication and collaboration
+
+For an OIDC pilot, configure the server and put the UI behind your organization's approved PKCE/token flow:
+
+```dotenv
+AUTH_MODE=oidc
+OIDC_ISSUER=https://identity.example.com/
+OIDC_JWKS_URL=https://identity.example.com/.well-known/jwks.json
+OIDC_AUDIENCE=abutron-research
+OIDC_WORKSPACE_ALLOWLIST=alpha-lab,beta-lab
+OIDC_ADMIN_GROUP=abutron-admins
+OIDC_RESEARCHER_GROUP=abutron-researchers
+```
+
+Tokens must contain `sub`, `iat`, and `exp`, plus the configured workspace and groups claims. Recognized groups are `abutron-admins`, `abutron-approvers`, `abutron-researchers`, and `abutron-viewers`; the most privileged recognized role wins. The browser accepts a short-lived bearer token for the current tab but does not perform the OIDC authorization-code flow itself. In API-key mode, use separate researcher/admin keys. `X-Demo-Role` and `X-Workspace` identity headers are only trusted when no API keys are configured and must not be exposed as a production identity mechanism.
+
+Comments and comparisons are available to analyst/admin roles. Task status changes are restricted to the assignee or an administrator. Research brief approval requires approver/admin; risk changes and paper-order approval require admin.
 
 ## Optional real model provider
 
@@ -151,6 +175,25 @@ SCHEDULER_TICKERS=NVDA,MSFT
 
 The server scheduler creates and executes a persistent `Scheduled full company analysis` run for each configured ticker after the daily UTC boundary, with a same-objective/day duplicate check. Workspace Settings displays this authoritative schedule. Browser reminder toggles are local preferences and never dispatch agents.
 
+## Notifications, PDFs, and audit export
+
+Research completion/failure creates persistent in-app notifications. Optionally set `NOTIFICATION_WEBHOOK_URL` and `NOTIFICATION_WEBHOOK_SECRET`; deliveries include an HMAC-SHA256 signature and retry at most five times with persistent state. No email or Slack delivery is implied.
+
+Completed runs expose an authenticated IC PDF. The Activity page's local JSON download and external S3 export are separate actions. For S3, configure `AUDIT_EXPORT_S3_BUCKET`, region, credentials through the normal AWS credential chain, and an organization-approved bucket policy/Object Lock configuration. The application verifies the chain, uploads a canonical JSON manifest, and records its SHA-256 and chain head. `AUDIT_EXPORT_RETENTION_DAYS` is export metadata, **not** proof that retention or WORM is enforced. Without a bucket, the export endpoint returns an explicit error rather than claiming external delivery.
+
+## Controlled live canary
+
+Offline evaluation is not a live quality or investment-performance result. Only after configuring public providers, a real OpenAI-compatible model, provider prices, and an identifiable SEC user agent, an operator can explicitly run:
+
+```bash
+cd backend
+../.venv/bin/python scripts/canary.py \
+  --live --tickers NVDA,MSFT --max-cost-usd 1.00 \
+  --output ../artifacts/live-canary.json
+```
+
+The command requires `--live`, `DATA_PROVIDER=public`, `AGENT_PROVIDER=openai`, 1–10 issuers, and a positive cost ceiling. It records provider/model failures per issuer. No live canary was run in this workspace; no external model cost or quality result is claimed.
+
 ## Verification
 
 ```bash
@@ -164,12 +207,12 @@ cd backend && ../.venv/bin/python -m scripts.evaluate
 
 Latest local verification:
 
-- Frontend production build passed; 12/12 Vitest tests passed.
-- Backend 27/27 pytest tests passed; Ruff passed.
-- Offline evaluation passed all three suites.
-- Fresh Alembic migration created all expected tables.
-- Chromium end-to-end suite passed 14 checks covering research, approvals, source hashes, exports, sandbox orders, scenarios, backtests, persistent risk edits, emergency-stop confirmation, audit verification, mobile overflow, and console errors.
-- Public provider and OpenAI-compatible transport were tested with mocked responses. No live SEC/Stooq/FRED request, hosted-model call, container build, or PostgreSQL server run was possible in this sandbox. Docker builds run in CI where Docker is available.
+- Frontend production build passed; 13/13 Vitest tests passed.
+- Backend 44/44 pytest tests passed; Ruff passed, including atomic concurrent rate-limit coverage.
+- Offline evaluation passed all specialist, abstention/backtest, and 13/13 adversarial cases. This is isolated/mock evidence, not live-model or investment-performance evidence.
+- Fresh Alembic migration matched the models; legacy upgrade/backfill, hash-v1 preservation, job requeueing, and unsafe v2 downgrade refusal passed.
+- Chromium end-to-end suite passed 21 checks covering research, approvals, source hashes, JSON/PDF exports, collaboration, comparisons, notifications, sandbox orders, scenarios, backtests, persistent risk edits, emergency-stop confirmation, audit verification, explicit unconfigured-S3 refusal, navigation persistence, mobile overflow, and unexpected browser/HTTP errors.
+- Public provider, OIDC, webhook, S3, and OpenAI-compatible transports were tested with isolated/mocked responses. No live SEC/Stooq/FRED request, hosted-model call, live canary, container build, or local PostgreSQL server run was possible in this sandbox. CI is configured to exercise PostgreSQL and Compose; its remote result is tracked separately.
 
 ## Project layout
 
@@ -205,6 +248,10 @@ docker-compose.yml         # API + private PostgreSQL volume
 - `GET|POST /api/v1/research/runs`
 - `GET /api/v1/research/runs/{id}`
 - `POST /api/v1/research/runs/{id}/approval`, `/cancel`
+- `GET|POST /api/v1/research/runs/{id}/comments`, `POST /research/runs/{id}/tasks`
+- `GET /research/runs/{id}/ic-pack.pdf`, `GET /research/compare`
+- `GET|POST /research/comparisons`, `GET /research/comparisons/{id}`
+- `GET /api/v1/review/tasks`, `PATCH /review/tasks/{id}`, `GET /jobs` (jobs are admin-only)
 - `GET|POST /api/v1/backtests`, `GET /backtests/{id}`
 - `GET /api/v1/portfolio/demo`, `/portfolio/scenarios`
 - `GET|POST /api/v1/paper/orders`
@@ -213,6 +260,8 @@ docker-compose.yml         # API + private PostgreSQL volume
 - `POST /api/v1/risk/emergency-stop`, `/risk/resume` — admin only
 - `GET /api/v1/audit/events`
 - `GET /api/v1/audit/verify` — admin only
+- `GET /api/v1/notifications`, `POST /notifications/{id}/read`
+- `POST /api/v1/audit/exports` — admin only, requires S3 configuration
 - `GET /metrics`, interactive docs at `/docs`
 
 See [`docs/OPERATIONS.md`](docs/OPERATIONS.md) for deployment and incident procedures, and [`docs/PRODUCT-REFERENCES.md`](docs/PRODUCT-REFERENCES.md) for the supplied design/research references.

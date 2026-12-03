@@ -18,8 +18,8 @@ from . import __version__
 from .api import router
 from .config import settings
 from .db import SessionLocal, init_db
+from .services.jobs import recover_interrupted_jobs, worker_loop
 from .services.portfolio import ensure_demo_portfolio
-from .services.research import recover_interrupted_runs
 from .services.risk import get_risk_policy
 from .services.scheduler import scheduler_loop
 
@@ -40,8 +40,14 @@ logger = logging.getLogger("abutron")
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    if settings.environment == "production" and (not settings.researcher_api_key or not settings.admin_api_key or settings.researcher_api_key == settings.admin_api_key):
-        raise RuntimeError("Production requires distinct ABUTRON_RESEARCHER_KEY and ABUTRON_ADMIN_KEY values")
+    if settings.environment == "production":
+        if settings.auth_mode == "oidc":
+            if not settings.oidc_issuer or not settings.oidc_jwks_url:
+                raise RuntimeError("Production OIDC requires OIDC_ISSUER and OIDC_JWKS_URL")
+        elif not settings.researcher_api_key or not settings.admin_api_key or settings.researcher_api_key == settings.admin_api_key:
+            raise RuntimeError("Production API-key mode requires distinct ABUTRON_RESEARCHER_KEY and ABUTRON_ADMIN_KEY values")
+    if settings.notification_webhook_url and not settings.notification_webhook_secret:
+        raise RuntimeError("NOTIFICATION_WEBHOOK_SECRET is required when NOTIFICATION_WEBHOOK_URL is configured")
     if settings.data_provider == "public" and "example.invalid" in settings.public_data_user_agent:
         raise RuntimeError("Public data requires an identifiable PUBLIC_DATA_USER_AGENT")
     init_db()
@@ -49,18 +55,20 @@ async def lifespan(_app: FastAPI):
     try:
         ensure_demo_portfolio(db)
         get_risk_policy(db)
-        recover_interrupted_runs(db)
+        recover_interrupted_jobs(db)
     finally:
         db.close()
     scheduler_task = asyncio.create_task(scheduler_loop()) if settings.scheduler_enabled else None
+    worker_task = asyncio.create_task(worker_loop()) if settings.worker_enabled and not settings.job_inline_execution else None
     logger.info("Abutron backend started", extra={"fields": {"version": __version__, "data_provider": settings.data_provider, "agent_provider": settings.agent_provider, "live_trading": False}})
     yield
-    if scheduler_task:
-        scheduler_task.cancel()
-        try:
-            await scheduler_task
-        except asyncio.CancelledError:
-            pass
+    for task in (scheduler_task, worker_task):
+        if task:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
 
 
 app = FastAPI(title="Abutron Research API", version=__version__, description="Research-only multi-agent and quantitative research API. No live order route.", lifespan=lifespan)
