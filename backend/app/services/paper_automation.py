@@ -93,7 +93,7 @@ def update_automation_policy(db: Session, payload: PaperAutomationPolicyUpdate, 
     event_type = "paper.automation_enabled" if policy.enabled and not was_enabled else "paper.automation_disabled" if was_enabled and not policy.enabled else "paper.automation_updated"
     append_audit(db, event_type, actor, payload={**payload.model_dump(), "version": policy.version, "signal_source": SIGNAL_SOURCE, "external_order_sent": False}, workspace=workspace)
     if was_enabled != policy.enabled:
-        notify(db, workspace, event_type, f"Paper automation {'enabled' if policy.enabled else 'disabled'}", f"{actor} changed the internal paper-only automation state. No broker is connected.", payload={"version": policy.version})
+        notify(db, workspace, event_type, f"Paper automation {'enabled' if policy.enabled else 'disabled'}", f"{actor} changed the internal paper-only automation state. This path cannot send broker orders.", payload={"version": policy.version})
     db.commit()
     return policy
 

@@ -36,7 +36,7 @@ export function Sidebar({ page, workspace = 'Alpha Lab', actor = 'Local reviewer
         <div className="sidebar__bottom">
           <div className="trading-lock">
             <div className="trading-lock__top"><span><LockKeyhole size={14} /> TRADING LOCKED</span><i /></div>
-            <p>Research and demo only.<br />No brokerage connected.</p>
+            <p>Research + guarded demo.<br />Live routing locked.</p>
           </div>
           <div className="sidebar-user">
             <div className="avatar">{actor.slice(0, 2).toUpperCase()}</div>

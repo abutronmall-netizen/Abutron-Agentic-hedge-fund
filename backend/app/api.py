@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
 from typing import Any
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Response, status
@@ -14,6 +15,10 @@ from .models import AuditEvent, BacktestRecord, Notification, PaperOrder, Resear
 from .schemas import (
     ApprovalCreate,
     BacktestCreate,
+    BrokerAccountInput,
+    BrokerOrderSubmit,
+    BrokerOrderValidate,
+    BrokerRoutingUpdate,
     CommentCreate,
     PaperAutomationPolicyUpdate,
     PaperOrderCreate,
@@ -27,6 +32,24 @@ from .schemas import (
 )
 from .security import CurrentUser, authorize, check_rate_limit
 from .services.backtest import save_backtest
+from .services.broker import (
+    BrokerServiceError,
+    broker_capabilities,
+    check_broker_connection,
+    create_broker_account,
+    get_broker_account,
+    get_broker_order,
+    list_broker_accounts,
+    list_broker_orders,
+    reconcile_broker_order,
+    serialize_broker_account,
+    serialize_broker_order,
+    set_broker_routing,
+    submit_broker_order,
+    update_broker_account,
+    validate_broker_order,
+)
+from .services.brokers.base import BrokerError
 from .services.collaboration import add_comment, compare_runs, create_task, list_comments, list_comparisons, list_tasks, save_comparison, update_task
 from .services.exports import export_audit, investment_committee_pdf
 from .services.notifications import serialize_notification
@@ -64,10 +87,20 @@ def _write(db: Session, user: User, endpoint: str = "write") -> User:
     return user
 
 
+@contextmanager
+def _broker_errors():
+    try:
+        yield
+    except BrokerServiceError as error:
+        raise HTTPException(error.status_code, error.message) from error
+    except BrokerError as error:
+        raise HTTPException(423 if error.code == "live_locked" else 422, error.message) from error
+
+
 @router.get("/health")
 def health(db: Session = Depends(get_db)) -> dict[str, Any]:
     db.execute(text("SELECT 1"))
-    return {"status": "ok", "version": __version__, "database": "ready", "dataProvider": settings.data_provider, "agentProvider": settings.agent_provider, "schedulerEnabled": settings.scheduler_enabled, "durableWorker": settings.worker_enabled and not settings.job_inline_execution, "paperAutomationWorker": settings.paper_automation_worker_enabled, "liveTrading": False, "paperExecution": "sandbox-only"}
+    return {"status": "ok", "version": __version__, "database": "ready", "dataProvider": settings.data_provider, "agentProvider": settings.agent_provider, "schedulerEnabled": settings.scheduler_enabled, "durableWorker": settings.worker_enabled and not settings.job_inline_execution, "paperAutomationWorker": settings.paper_automation_worker_enabled, "brokerIntegration": True, "brokerDemoExecutionEnabled": settings.broker_demo_execution_enabled, "liveTrading": False, "liveRoutingLocked": True, "paperExecution": "sandbox-only"}
 
 
 @router.get("/auth/session")
@@ -301,6 +334,86 @@ def paper_automation_runs(user: CurrentUser, limit: int = Query(default=30, ge=1
     return [serialize_automation_run(run) for run in list_automation_runs(db, user.workspace, limit)]
 
 
+@router.get("/brokers/capabilities")
+def broker_integration_capabilities(user: CurrentUser) -> dict:
+    _read(user)
+    return broker_capabilities()
+
+
+@router.get("/brokers/accounts")
+def broker_accounts(user: CurrentUser, db: Session = Depends(get_db)) -> list[dict]:
+    _read(user)
+    return [serialize_broker_account(account) for account in list_broker_accounts(db, user.workspace)]
+
+
+@router.post("/brokers/accounts", status_code=status.HTTP_201_CREATED)
+def create_account(payload: BrokerAccountInput, user: CurrentUser, db: Session = Depends(get_db)) -> dict:
+    authorize(user, "admin")
+    check_rate_limit(db, user, "write")
+    with _broker_errors():
+        return serialize_broker_account(create_broker_account(db, payload, user.actor, user.workspace))
+
+
+@router.put("/brokers/accounts/{account_id}")
+def update_account(account_id: str, payload: BrokerAccountInput, user: CurrentUser, db: Session = Depends(get_db)) -> dict:
+    authorize(user, "admin")
+    check_rate_limit(db, user, "write")
+    with _broker_errors():
+        account = get_broker_account(db, account_id, user.workspace)
+        return serialize_broker_account(update_broker_account(db, account, payload, user.actor))
+
+
+@router.post("/brokers/accounts/{account_id}/check")
+def check_account_connection(account_id: str, user: CurrentUser, db: Session = Depends(get_db)) -> dict:
+    authorize(user, "admin")
+    check_rate_limit(db, user, "write")
+    with _broker_errors():
+        account = get_broker_account(db, account_id, user.workspace)
+        return serialize_broker_account(check_broker_connection(db, account, user.actor))
+
+
+@router.post("/brokers/accounts/{account_id}/routing")
+def change_account_routing(account_id: str, payload: BrokerRoutingUpdate, user: CurrentUser, db: Session = Depends(get_db)) -> dict:
+    authorize(user, "admin")
+    check_rate_limit(db, user, "write")
+    with _broker_errors():
+        account = get_broker_account(db, account_id, user.workspace)
+        return serialize_broker_account(set_broker_routing(db, account, payload.enabled, user.actor))
+
+
+@router.get("/brokers/orders")
+def broker_orders(user: CurrentUser, limit: int = Query(default=100, ge=1, le=500), db: Session = Depends(get_db)) -> list[dict]:
+    _read(user)
+    return [serialize_broker_order(order) for order in list_broker_orders(db, user.workspace, limit)]
+
+
+@router.post("/brokers/accounts/{account_id}/orders/validate", status_code=status.HTTP_201_CREATED)
+def validate_order_intent(account_id: str, payload: BrokerOrderValidate, user: CurrentUser, db: Session = Depends(get_db)) -> dict:
+    authorize(user, "admin")
+    check_rate_limit(db, user, "write")
+    with _broker_errors():
+        account = get_broker_account(db, account_id, user.workspace)
+        return serialize_broker_order(validate_broker_order(db, account, payload, user.actor))
+
+
+@router.post("/brokers/orders/{order_id}/submit")
+def submit_order_intent(order_id: str, payload: BrokerOrderSubmit, user: CurrentUser, db: Session = Depends(get_db)) -> dict:
+    authorize(user, "admin")
+    check_rate_limit(db, user, "write")
+    with _broker_errors():
+        order = get_broker_order(db, order_id, user.workspace)
+        return serialize_broker_order(submit_broker_order(db, order, user.actor))
+
+
+@router.post("/brokers/orders/{order_id}/reconcile")
+def reconcile_order_intent(order_id: str, user: CurrentUser, db: Session = Depends(get_db)) -> dict:
+    authorize(user, "admin")
+    check_rate_limit(db, user, "write")
+    with _broker_errors():
+        order = get_broker_order(db, order_id, user.workspace)
+        return serialize_broker_order(reconcile_broker_order(db, order, user.actor))
+
+
 @router.get("/risk/policy")
 def risk_policy(user: CurrentUser, db: Session = Depends(get_db)) -> dict:
     _read(user)
@@ -351,6 +464,10 @@ def create_audit_export(user: CurrentUser, db: Session = Depends(get_db)) -> dic
 
 
 @router.get("/system/config")
-def public_config(user: CurrentUser) -> dict:
+def public_config(user: CurrentUser, db: Session = Depends(get_db)) -> dict:
     _read(user)
-    return {"dataProvider": settings.data_provider, "agentProvider": settings.agent_provider, "model": settings.model_name, "authMode": settings.auth_mode, "scheduler": {"enabled": settings.scheduler_enabled, "timeUtc": settings.scheduler_time_utc, "tickers": settings.scheduler_tickers}, "capabilities": {"liveTrading": False, "paperTrading": True, "externalOrderRoute": False, "realTimeMarketData": False, "durableJobs": True, "autonomousPaperTrading": True, "paperAutomationWorker": settings.paper_automation_worker_enabled, "brokerDemoConnected": False, "externalAuditConfigured": bool(settings.audit_export_s3_bucket), "notificationsConfigured": bool(settings.notification_webhook_url and settings.notification_webhook_secret)}}
+    broker_demo_connected = any(
+        account.environment == "demo" and serialize_broker_account(account)["connected"]
+        for account in list_broker_accounts(db, user.workspace)
+    )
+    return {"dataProvider": settings.data_provider, "agentProvider": settings.agent_provider, "model": settings.model_name, "authMode": settings.auth_mode, "scheduler": {"enabled": settings.scheduler_enabled, "timeUtc": settings.scheduler_time_utc, "tickers": settings.scheduler_tickers}, "capabilities": {"liveTrading": False, "paperTrading": True, "externalOrderRoute": settings.broker_demo_execution_enabled, "brokerIntegration": True, "brokerDemoExecutionEnabled": settings.broker_demo_execution_enabled, "liveRoutingLocked": True, "realTimeMarketData": False, "durableJobs": True, "autonomousPaperTrading": True, "paperAutomationWorker": settings.paper_automation_worker_enabled, "brokerDemoConnected": broker_demo_connected, "externalAuditConfigured": bool(settings.audit_export_s3_bucket), "notificationsConfigured": bool(settings.notification_webhook_url and settings.notification_webhook_secret)}}

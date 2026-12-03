@@ -15,7 +15,10 @@ services:
     # No host port is exposed by default; keep the database private to Compose.
 
   api:
-    build: .
+    build:
+      context: .
+      args:
+        INSTALL_CTRADER: ${INSTALL_CTRADER:-false}
     image: ${ABUTRON_IMAGE:-abutron-research-os:local}
     environment:
       DATABASE_URL: postgresql+psycopg://abutron:${POSTGRES_PASSWORD:-local-development-only}@postgres:5432/abutron
@@ -49,6 +52,9 @@ services:
       PAPER_AUTOMATION_WORKER_ENABLED: ${PAPER_AUTOMATION_WORKER_ENABLED:-true}
       PAPER_AUTOMATION_POLL_SECONDS: ${PAPER_AUTOMATION_POLL_SECONDS:-1}
       PAPER_AUTOMATION_LEASE_SECONDS: ${PAPER_AUTOMATION_LEASE_SECONDS:-120}
+      BROKER_DEMO_EXECUTION_ENABLED: ${BROKER_DEMO_EXECUTION_ENABLED:-false}
+      BROKER_CONNECTION_TTL_SECONDS: ${BROKER_CONNECTION_TTL_SECONDS:-900}
+      BROKER_ORDER_RECOVERY_SECONDS: ${BROKER_ORDER_RECOVERY_SECONDS:-120}
       AUTH_MODE: ${AUTH_MODE:-demo}
       DEFAULT_WORKSPACE: ${DEFAULT_WORKSPACE:-alpha-lab}
       OIDC_ISSUER: ${OIDC_ISSUER:-}

@@ -233,6 +233,70 @@ class PaperAutomationRun(Base):
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
+class BrokerAccount(Base):
+    __tablename__ = "broker_accounts"
+    __table_args__ = (UniqueConstraint("workspace", "alias", name="uq_broker_accounts_workspace_alias"),)
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    workspace: Mapped[str] = mapped_column(String(80), index=True)
+    alias: Mapped[str] = mapped_column(String(120))
+    broker: Mapped[str] = mapped_column(String(40))
+    platform: Mapped[str] = mapped_column(String(20))
+    environment: Mapped[str] = mapped_column(String(10))
+    server: Mapped[str] = mapped_column(String(160), default="")
+    credential_secret_ref: Mapped[str] = mapped_column(String(120))
+    symbol_map: Mapped[dict] = mapped_column(JSON, default=dict)
+    max_order_volume_lots: Mapped[float] = mapped_column(Float, default=0.01)
+    max_order_notional: Mapped[float] = mapped_column(Float, default=250)
+    max_daily_orders: Mapped[int] = mapped_column(Integer, default=2)
+    routing_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    status: Mapped[str] = mapped_column(String(40), default="not_checked", index=True)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    last_snapshot: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    last_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    created_by: Mapped[str] = mapped_column(String(120))
+    updated_by: Mapped[str] = mapped_column(String(120))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
+class BrokerOrder(Base):
+    __tablename__ = "broker_orders"
+    __table_args__ = (UniqueConstraint("workspace", "client_order_id", name="uq_broker_orders_workspace_client_id"),)
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    workspace: Mapped[str] = mapped_column(String(80), index=True)
+    account_id: Mapped[str] = mapped_column(ForeignKey("broker_accounts.id", ondelete="RESTRICT"), index=True)
+    account_version: Mapped[int] = mapped_column(Integer)
+    client_order_id: Mapped[str] = mapped_column(String(40))
+    request_hash: Mapped[str] = mapped_column(String(64))
+    symbol: Mapped[str] = mapped_column(String(32), index=True)
+    side: Mapped[str] = mapped_column(String(8))
+    volume_lots: Mapped[float] = mapped_column(Float)
+    environment: Mapped[str] = mapped_column(String(10))
+    status: Mapped[str] = mapped_column(String(40), default="validated", index=True)
+    reference_price: Mapped[float | None] = mapped_column(Float, nullable=True)
+    estimated_notional: Mapped[float | None] = mapped_column(Float, nullable=True)
+    notional_currency: Mapped[str] = mapped_column(String(16), default="")
+    risk_snapshot: Mapped[dict] = mapped_column(JSON, default=dict)
+    broker_order_id: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    broker_deal_id: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    execution_price: Mapped[float | None] = mapped_column(Float, nullable=True)
+    executed_volume_lots: Mapped[float | None] = mapped_column(Float, nullable=True)
+    result_metadata: Mapped[dict] = mapped_column(JSON, default=dict)
+    submission_attempted: Mapped[bool] = mapped_column(Boolean, default=False)
+    external_order_sent: Mapped[bool | None] = mapped_column(Boolean, nullable=True, default=False)
+    live_order_sent: Mapped[bool] = mapped_column(Boolean, default=False)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_by: Mapped[str] = mapped_column(String(120))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+    validated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    submitted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
 class SchedulerLock(Base):
     __tablename__ = "scheduler_locks"
 

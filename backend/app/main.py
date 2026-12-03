@@ -18,6 +18,7 @@ from . import __version__
 from .api import router
 from .config import settings
 from .db import SessionLocal, init_db
+from .services.broker import recover_interrupted_broker_orders
 from .services.jobs import recover_interrupted_jobs, worker_loop
 from .services.paper_automation import automation_worker_loop, recover_interrupted_automation
 from .services.portfolio import ensure_demo_portfolio
@@ -58,6 +59,7 @@ async def lifespan(_app: FastAPI):
         get_risk_policy(db)
         recover_interrupted_jobs(db)
         recover_interrupted_automation(db)
+        recover_interrupted_broker_orders(db)
     finally:
         db.close()
     scheduler_task = asyncio.create_task(scheduler_loop()) if settings.scheduler_enabled else None
@@ -74,7 +76,7 @@ async def lifespan(_app: FastAPI):
                 pass
 
 
-app = FastAPI(title="Abutron Research API", version=__version__, description="Research and internal paper-automation API. No broker or live order route.", lifespan=lifespan)
+app = FastAPI(title="Abutron Research API", version=__version__, description="Research, internal paper automation, and guarded MT5/cTrader broker-demo integration. Real-money routing is hard-locked.", lifespan=lifespan)
 
 
 @app.middleware("http")

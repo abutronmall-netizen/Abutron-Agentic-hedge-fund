@@ -47,12 +47,12 @@ export interface ApiResearchRun {
 }
 export interface ApiHealth {
   status: string; version: string; database: string; dataProvider: string; agentProvider: string
-  schedulerEnabled: boolean; durableWorker: boolean; paperAutomationWorker: boolean; liveTrading: boolean; paperExecution: string
+  schedulerEnabled: boolean; durableWorker: boolean; paperAutomationWorker: boolean; liveTrading: boolean; liveRoutingLocked: boolean; brokerIntegration: boolean; brokerDemoExecutionEnabled: boolean; paperExecution: string
 }
 export interface ApiSystemConfig {
   dataProvider: string; agentProvider: string; model: string; authMode: string
   scheduler: { enabled: boolean; timeUtc: string; tickers: string[] }
-  capabilities: { liveTrading: boolean; paperTrading: boolean; externalOrderRoute: boolean; realTimeMarketData: boolean; durableJobs: boolean; autonomousPaperTrading: boolean; paperAutomationWorker: boolean; brokerDemoConnected: boolean; externalAuditConfigured: boolean; notificationsConfigured: boolean }
+  capabilities: { liveTrading: boolean; paperTrading: boolean; externalOrderRoute: boolean; brokerIntegration: boolean; brokerDemoExecutionEnabled: boolean; liveRoutingLocked: boolean; realTimeMarketData: boolean; durableJobs: boolean; autonomousPaperTrading: boolean; paperAutomationWorker: boolean; brokerDemoConnected: boolean; externalAuditConfigured: boolean; notificationsConfigured: boolean }
 }
 export interface ApiPosition {
   symbol: string; name: string; quantity: number; averagePrice: number; referencePrice: number
@@ -83,6 +83,37 @@ export interface ApiReviewTask { id: string; runId: string; title: string; descr
 export interface ApiNotification { id: number; eventType: string; title: string; body: string; runId: string | null; channel: string; status: string; readAt: string | null; createdAt: string; lastError: string | null }
 export interface ApiRunComparison { id: string; name: string; leftRunId: string; rightRunId: string; createdBy: string; createdAt: string; result: { tickers: string[]; snapshots: string[]; costDeltaUsd: number; warning: string; metricChanges: { label: string; left: string | null; right: string | null }[]; agentChanges: { role: string; leftStance: string | null; rightStance: string | null; confidenceDelta: number | null; summaryChanged: boolean }[] } }
 export interface ApiAuditExport { id: string; location: string; sha256: string; eventCount: number; chainHead: string; createdAt: string }
+export function createBrokerClientOrderId() {
+  return `ab-${crypto.randomUUID().replaceAll('-', '').slice(0, 24)}`
+}
+
+export interface ApiBrokerCapabilities {
+  liveRoutingLocked: boolean
+  liveLockReason: string
+  demoExecutionEnabled: boolean
+  autonomousBrokerRouting: boolean
+  submissionWorkflow: string
+  platforms: Record<string, { dependencyInstalled: boolean; runtimeReady: boolean; runtimeRequirement: string; demoHost: string; liveHost: string }>
+}
+export interface ApiBrokerAccount {
+  id: string; alias: string; broker: 'fp_markets' | 'ic_markets'; platform: 'mt5' | 'ctrader'; environment: 'demo' | 'live'
+  server: string; credentialSecretRef: string; missingCredentialKeys: string[]; symbolMap: Record<string, string>
+  maxOrderVolumeLots: number; maxOrderNotional: number; maxDailyOrders: number; routingEnabled: boolean; configuredRoutingFlag: boolean
+  status: string; connected: boolean; lastError: string | null
+  lastSnapshot: { accountId: string; server: string; currency: string; balance: number | null } | null
+  lastCheckedAt: string | null; version: number; liveRoutingLocked: boolean
+}
+export interface ApiBrokerOrder {
+  id: string; accountId: string; accountVersion: number; clientOrderId: string; symbol: string; side: 'buy' | 'sell'; volumeLots: number
+  environment: 'demo' | 'live'; status: string; referencePrice: number | null; estimatedNotional: number | null; notionalCurrency: string
+  riskSnapshot: Record<string, unknown>; brokerOrderId: string | null; executionPrice: number | null; executedVolumeLots: number | null
+  submissionAttempted: boolean; externalOrderSent: boolean | null; liveOrderSent: boolean; error: string | null; createdBy: string; createdAt: string; submittedAt: string | null
+}
+export interface ApiBrokerAccountInput {
+  alias: string; broker: 'fp_markets' | 'ic_markets'; platform: 'mt5' | 'ctrader'; environment: 'demo' | 'live'; server: string
+  credentialSecretRef: string; symbolMap: Record<string, string>; maxOrderVolumeLots: number; maxOrderNotional: number; maxDailyOrders: number
+}
+
 export interface ApiAutomationPolicyInput {
   enabled: boolean; strategy: 'momentum' | 'mean_reversion'; symbols: ('NVDA' | 'MSFT' | 'AVGO')[]
   maxOrderNotional: number; maxTradesPerDay: number; intervalSeconds: number
@@ -132,6 +163,15 @@ export const api = {
   stopPaperAutomation: () => request<ApiAutomationPolicy>('/paper/automation/stop', { method: 'POST', body: '{}' }),
   runPaperAutomation: () => request<ApiAutomationRun>('/paper/automation/run', { method: 'POST', body: '{}' }),
   paperAutomationRuns: () => request<ApiAutomationRun[]>('/paper/automation/runs'),
+  brokerCapabilities: () => request<ApiBrokerCapabilities>('/brokers/capabilities'),
+  brokerAccounts: () => request<ApiBrokerAccount[]>('/brokers/accounts'),
+  createBrokerAccount: (input: ApiBrokerAccountInput) => request<ApiBrokerAccount>('/brokers/accounts', { method: 'POST', body: JSON.stringify(input) }),
+  checkBrokerConnection: (id: string) => request<ApiBrokerAccount>(`/brokers/accounts/${encodeURIComponent(id)}/check`, { method: 'POST', body: '{}' }),
+  setBrokerRouting: (id: string, enabled: boolean) => request<ApiBrokerAccount>(`/brokers/accounts/${encodeURIComponent(id)}/routing`, { method: 'POST', body: JSON.stringify({ enabled }) }),
+  brokerOrders: () => request<ApiBrokerOrder[]>('/brokers/orders'),
+  validateBrokerOrder: (accountId: string, input: { clientOrderId: string; symbol: string; side: 'buy' | 'sell'; volumeLots: number }) => request<ApiBrokerOrder>(`/brokers/accounts/${encodeURIComponent(accountId)}/orders/validate`, { method: 'POST', body: JSON.stringify(input) }),
+  submitBrokerOrder: (id: string, confirmation: string) => request<ApiBrokerOrder>(`/brokers/orders/${encodeURIComponent(id)}/submit`, { method: 'POST', body: JSON.stringify({ confirmation }) }),
+  reconcileBrokerOrder: (id: string) => request<ApiBrokerOrder>(`/brokers/orders/${encodeURIComponent(id)}/reconcile`, { method: 'POST', body: '{}' }),
   riskPolicy: () => request<ApiRiskPolicy>('/risk/policy'),
   saveRiskPolicy: (settings: import('./types').RiskSettings) => request<ApiRiskPolicy>('/risk/policy', { method: 'PUT', body: JSON.stringify(settings) }),
   emergencyStop: () => request<ApiRiskPolicy>('/risk/emergency-stop', { method: 'POST', body: '{}' }),

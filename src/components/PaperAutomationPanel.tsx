@@ -53,7 +53,7 @@ export function PaperAutomationPanel({ onChanged, onToast }: { onChanged: () => 
       const updated = await api.savePaperAutomationPolicy({ enabled, strategy, symbols: symbols as ApiAutomationPolicy['symbols'], maxOrderNotional, maxTradesPerDay, intervalSeconds })
       applyPolicy(updated)
       await refreshRuns()
-      onToast(enabled ? 'Autonomous internal paper trading enabled · no broker connected' : 'Paper automation settings saved · automation remains disabled')
+      onToast(enabled ? 'Autonomous internal paper trading enabled · no broker orders' : 'Paper automation settings saved · automation remains disabled')
     } catch (reason) { setError((reason as Error).message) } finally { setBusy(false) }
   }
 
@@ -81,7 +81,7 @@ export function PaperAutomationPanel({ onChanged, onToast }: { onChanged: () => 
 
   const latest = runs[0]
   return <section className="card automation-panel" aria-label="Autonomous paper trading">
-    <div className="card-header automation-heading"><div><div className="card-title"><Bot size={17} />Autonomous paper trading</div><p>Fixture signals → policy checks → internal sandbox fills. No broker credentials or external orders.</p></div><span className={`automation-state ${policy?.enabled ? 'automation-state--on' : ''}`}><i />{policy?.enabled ? 'ENABLED · PAPER ONLY' : 'DISABLED'}</span></div>
+    <div className="card-header automation-heading"><div><div className="card-title"><Bot size={17} />Autonomous paper trading</div><p>Fixture signals → policy checks → internal sandbox fills. This path uses no broker credentials or external orders.</p></div><span className={`automation-state ${policy?.enabled ? 'automation-state--on' : ''}`}><i />{policy?.enabled ? 'ENABLED · PAPER ONLY' : 'DISABLED'}</span></div>
     <div className="automation-boundary"><span><LockKeyhole size={14} />INTERNAL SIMULATION</span><strong>FP Markets / IC Markets: not connected</strong><small>{policy?.workerAvailable ? 'Scheduled worker available' : 'Manual cycles only in this deployment'} · Signal source: {policy?.signalSource ?? 'illustrative fixture data'}</small></div>
     {error && <div className="inline-error" role="alert"><AlertTriangle size={14} /><span>{error}</span><button onClick={() => setError('')} aria-label="Dismiss automation error">×</button></div>}
     <div className="automation-layout">

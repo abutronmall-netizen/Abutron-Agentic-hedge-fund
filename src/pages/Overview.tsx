@@ -94,7 +94,7 @@ export function Overview({ activity, onNavigate, onStrategy, onRun }: { activity
           <section className="guardrail-note"><ShieldCheck size={20} /><div><strong>6 of 6 guardrails active</strong><p>Live trading is disabled at system level.</p></div><button onClick={() => onNavigate('risk')}><ChevronRight size={16} /></button></section>
         </aside>
       </div>
-      <footer className="page-footer"><span><i /> Demo workspace</span><span>Simulated market data · No brokerage connected</span><span>ABUTRON v0.9.4</span></footer>
+      <footer className="page-footer"><span><i /> Demo workspace</span><span>Simulated market data · Live routing hard-locked</span><span>ABUTRON v0.9.4</span></footer>
     </div>
   )
 }

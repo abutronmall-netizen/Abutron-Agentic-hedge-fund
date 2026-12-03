@@ -10,8 +10,9 @@ FROM python:3.11-slim AS runtime
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1
 WORKDIR /app
 RUN groupadd --system abutron && useradd --system --gid abutron abutron
-COPY backend/requirements.txt /app/backend/requirements.txt
-RUN pip install -r /app/backend/requirements.txt
+ARG INSTALL_CTRADER=false
+COPY backend/requirements.txt backend/requirements-brokers.txt /app/backend/
+RUN pip install -r /app/backend/requirements.txt && if [ "$INSTALL_CTRADER" = "true" ]; then pip install -r /app/backend/requirements-brokers.txt; fi
 COPY backend /app/backend
 COPY --from=frontend /build/dist /app/dist
 RUN chown -R abutron:abutron /app

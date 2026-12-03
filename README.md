@@ -1,8 +1,8 @@
 # Abutron Research OS
 
-A research-first investment workspace with a React/TypeScript frontend and a persistent FastAPI backend. Abutron coordinates bounded specialist research, hashed evidence snapshots, reproducible experiments, human approvals, deterministic portfolio scenarios, and sandbox-only paper orders.
+A research-first investment workspace with a React/TypeScript frontend and a persistent FastAPI backend. Abutron coordinates bounded specialist research, hashed evidence snapshots, reproducible experiments, human approvals, deterministic portfolio scenarios, internal paper orders, and separately guarded MT5/cTrader broker-demo orders.
 
-> **Safety boundary:** there is no brokerage integration and no live-order route. Demo market series and company fixtures are illustrative. Nothing here is investment advice or evidence of future performance. A research approval never creates an order; manual paper-order approval and explicitly enabled paper automation can only update the internal simulated ledger.
+> **Safety boundary:** real-money routing is hard-locked. Broker-demo submission is also disabled by default and requires server opt-in, a real account connection check, per-account routing, risk limits, and explicit admin confirmation. No broker account is connected in this workspace; mocked adapter tests are not evidence of broker connectivity or fills. Demo market series and company fixtures are illustrative. Nothing here is investment advice or evidence of future performance. Research approvals and internal paper automation cannot create broker orders.
 
 ## Implemented capabilities
 
@@ -60,13 +60,26 @@ The engine does not optimize parameters on the holdout. Repeated manual tuning o
 - A workspace-scoped database lease prevents concurrent cycles. The worker executes only due enabled policies, while an admin can explicitly run a manual cycle. Worker availability is reported honestly in the UI. Startup recovery preserves prior fills, reconciles stale run/order lineage, rejects unfinished intents, and leaves healthy leases on other replicas untouched.
 - Existing position limits, cash and daily-loss controls, stale-order rejection, and emergency halt remain mandatory. Emergency stop disables automation and clears its lease; resuming normal risk controls does not re-enable it.
 - Automation orders are marked `autonomous-paper`, retain their run lineage, and may be filled only by their linked internal cycle. They cannot be human-approved through the manual order endpoint. Every run records `external_order_sent: false`.
-- There is **no FP Markets or IC Markets connection**, no broker-hosted demo account, no live-funds route, and no endpoint for external orders. The UI explicitly labels this execution as an internal simulation.
+- This path never selects an FP Markets or IC Markets account and cannot send an external order. Broker-demo integration is a separate, non-autonomous workflow described below.
 - Configuration APIs and stop/run controls are admin-only. Researchers and viewers may read policy/history; every configuration, execution, rejection, and stop writes the workspace audit chain and creates a notification.
+
+### Guarded MT5 and cTrader broker integration
+
+- Configurable account aliases pair FP Markets or IC Markets with either platform, with independent server, demo/live label, symbol map, and order limits.
+- Official MT5 terminal and cTrader Open API adapter paths support demo/live environment selection and read-only account checks. Live order validation/submission is refused by unconditional code-level locks; selecting a live adapter is not authorization to use real funds.
+- Broker-demo submission defaults off at both server and account level. A fresh successful connection, unchanged validated intent, volume/notional/daily limits, and explicit admin confirmation are mandatory.
+- Two-step workflow: **persist and validate intent → separately confirm one demo submission → reconcile**. Client order IDs and an atomic state claim provide idempotency; uncertain outcomes become `unknown` and cannot be blindly retried.
+- MT5 verifies terminal account/server/trade mode, symbol volume/tick metadata, and `order_check`. cTrader authenticates application/account, uses fixed environment hosts, broker-provided lot metadata, normalized indicative trend-bar prices, execution-event distinctions, and paginated client-ID history lookup.
+- Credentials are read only from server-side secret-reference prefixes. Account APIs never accept or return credential values. Connection state expires after 15 minutes and is reset by account configuration changes.
+- Emergency stop disables broker-demo routing but never claims to cancel broker-side orders or liquidate broker accounts. Broker records do not alter the internal paper portfolio.
+- The Portfolio page has a separate Broker connectivity section for account aliases, connection checks, routing, two-step orders, and reconciliation. No autonomous broker route exists.
+
+See **[Broker integration and demo-validation runbook](docs/BROKERS.md)** for optional runtime installation, credential provisioning, API details, failure handling, and the unverified real-connectivity boundary.
 
 ### Controls and operations
 
 - Persistent risk policy controlling backtest Sharpe/drawdown gates, single-name order limits, daily-loss order blocking, and optional 2× turnover-cost validation.
-- Admin-only emergency stop that disables autonomous paper trading, liquidates only internal paper positions, moves the demo book to cash, and blocks new intents until explicit resume; liquidations are not silently restored and risk resume does not re-enable automation.
+- Admin-only emergency stop that disables autonomous paper trading and broker-demo routing, liquidates only internal paper positions, moves the demo book to cash, and blocks new intents until explicit resume; liquidations are not silently restored and risk resume re-enables neither automation nor broker routing.
 - OIDC bearer authentication using issuer/audience/signature/expiry validation, workspace allowlists, and highest-recognized-role group mapping; development-only demo identities and researcher/admin API-key compatibility remain available.
 - Workspace isolation across research, collaboration, backtests, policies, positions, orders, notifications, jobs, and audit exports. Persistent atomic rate limits cover reads, writes, and research starts.
 - Browser-session API key, OIDC bearer token, and demo workspace entry in Workspace Settings; credentials are stored in `sessionStorage`, not localStorage or source code. The UI does not implement an OIDC redirect/PKCE client.
@@ -237,12 +250,13 @@ cd backend && ../.venv/bin/python -m scripts.evaluate
 
 Latest local verification:
 
-- Frontend production build passed; 13/13 Vitest tests passed.
-- Backend 60/60 pytest tests passed; Ruff passed, including atomic concurrent rate-limit, autonomous-paper lease/stop, workspace-isolation, interrupted-run recovery, and serverless-worker guard coverage.
+- Frontend production build passed; 15/15 Vitest tests passed, including broker client-order-ID contracts.
+- Backend 73/73 pytest tests passed; Ruff passed, including atomic concurrent rate-limit, autonomous-paper lease/stop, broker demo/live locks, mocked MT5/cTrader contracts, idempotent submission, reconciliation, workspace-isolation, interrupted-run recovery, and serverless-worker guard coverage.
 - Offline evaluation passed all specialist, abstention/backtest, and 13/13 adversarial cases. This is isolated/mock evidence, not live-model or investment-performance evidence.
 - Fresh Alembic migration matched the models; legacy upgrade/backfill, hash-v1 preservation, job requeueing, and unsafe v2 downgrade refusal passed.
-- Chromium end-to-end suite passed 25 checks covering research, approvals, source hashes, JSON/PDF exports, collaboration, comparisons, notifications, manual sandbox orders, scheduled autonomous paper fills, daily-cap skips, explicit automation stop, scenarios, backtests, persistent risk edits, emergency-stop confirmation, audit verification, explicit unconfigured-S3 refusal, navigation persistence, mobile overflow, and unexpected browser/HTTP errors.
-- Public provider, OIDC, webhook, S3, and OpenAI-compatible transports were tested with isolated/mocked responses. No live SEC/Stooq/FRED request, hosted-model call, live canary, container build, or local PostgreSQL server run was possible in this sandbox. CI is configured to exercise PostgreSQL and Compose; its remote result is tracked separately.
+- The pre-broker baseline Chromium end-to-end suite passed 25 checks covering research, approvals, source hashes, JSON/PDF exports, collaboration, comparisons, notifications, manual sandbox orders, scheduled autonomous paper fills, daily-cap skips, explicit automation stop, scenarios, backtests, persistent risk edits, emergency-stop confirmation, audit verification, explicit unconfigured-S3 refusal, navigation persistence, mobile overflow, and unexpected browser/HTTP errors.
+- A focused post-integration Chromium check passed 6 checks covering locked/disabled broker API state, honest empty UI, generic alias controls with cancel/no persistence, desktop/mobile overflow, and unexpected browser/HTTP errors. The earlier 25-check fullstack result predates broker integration.
+- Public provider, OIDC, webhook, S3, OpenAI-compatible, MT5, and cTrader transports were tested with isolated/mocked responses. No live SEC/Stooq/FRED request, hosted-model call, live canary, real broker connection/order/reconciliation/fill, container build, or local PostgreSQL server run was possible in this sandbox. CI is configured to exercise PostgreSQL and Compose; its remote result is tracked separately.
 
 ## Project layout
 
@@ -286,6 +300,10 @@ docker-compose.yml         # API + private PostgreSQL volume
 - `GET /api/v1/portfolio/demo`, `/portfolio/scenarios`
 - `GET|POST /api/v1/paper/orders`
 - `POST /api/v1/paper/orders/{id}/decision` — admin only
+- `GET|PUT /api/v1/paper/automation/policy`, `POST /paper/automation/run`, `/stop` — writes are admin only
+- `GET /api/v1/brokers/capabilities`, `/brokers/accounts`, `/brokers/orders`
+- `POST /api/v1/brokers/accounts`, `POST /brokers/accounts/{id}/check`, `/routing`, `/orders/validate` — admin only
+- `POST /api/v1/brokers/orders/{id}/submit`, `/reconcile` — admin only
 - `GET|PUT /api/v1/risk/policy` — writes are admin only
 - `POST /api/v1/risk/emergency-stop`, `/risk/resume` — admin only
 - `GET /api/v1/audit/events`

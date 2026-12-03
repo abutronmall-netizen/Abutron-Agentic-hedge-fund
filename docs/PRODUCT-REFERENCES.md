@@ -35,7 +35,7 @@ The following links were also supplied as background for the product direction:
 
 ## Deliberate product decisions
 
-1. **Research, not order execution.** No brokerage credentials, live order endpoints, or autonomous execution claims exist in the application.
+1. **Research first, never autonomous broker execution.** Broker credentials remain outside agent tools; external demo orders require a separate validated admin workflow, and live routing is hard-locked.
 2. **Evidence stays attached.** Material claims in the committee brief expose numbered source excerpts and snapshot metadata.
 3. **Disagreement is a first-class output.** Agents do not collapse into an artificial unanimous recommendation.
 4. **Humans own consequential decisions.** Committee briefs and risk commentary require explicit human review; approval never creates an order.

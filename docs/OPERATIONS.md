@@ -8,8 +8,9 @@
 | Public deterministic | SEC / Stooq / FRED snapshots | Deterministic generic review | SQLite or PostgreSQL | Adapter testing without model cost |
 | Public model | SEC / Stooq / FRED snapshots | OpenAI-compatible endpoint | PostgreSQL recommended | Controlled research pilot |
 | Autonomous paper | Recorded fixture prices | Momentum / mean-reversion fixtures | SQLite or PostgreSQL | Explicitly enabled internal simulation |
-| Broker-hosted demo | **Not connected** | **Not applicable** | **No FP Markets / IC Markets account** | Deliberately unavailable |
-| Live trading | **Not implemented** | **Not implemented** | **No route** | Deliberately unavailable |
+| Guarded broker-hosted demo | Broker account data only; cTrader M1 reference or MT5 tick | Not applicable; no agent route | Broker accounts/orders in PostgreSQL recommended | Explicit admin validation/submission after runtime setup |
+| Live account check | Read-only MT5/cTrader account snapshot | Not applicable | Connection metadata only | Live order routing remains hard-locked |
+| Live trading | **Locked in code** | **Not applicable** | **No live orders permitted** | Requires later explicit unlock and code change |
 
 The UI must not be used to infer which mode produced a result without checking the run's provider metadata. Every persisted run stores its provider, model, snapshot, source hashes, and tool traces.
 
@@ -26,7 +27,7 @@ The UI must not be used to infer which mode produced a result without checking t
 9. Keep scheduler execution on one replica as an operational safeguard even though PostgreSQL advisory/SQLite database locks and duplicate checks are implemented. Durable jobs use bounded leases and PostgreSQL `SKIP LOCKED`.
 10. Back up PostgreSQL and test restoration. Audit hashes do not replace backups or WORM storage. If external audit export is enabled, configure and independently verify the S3 bucket policy/Object Lock; application retention metadata is not enforcement.
 11. Scrape `/metrics` only on an approved observability network. Add authentication at the proxy if required by policy.
-12. Keep live brokerage credentials out of the environment. There is no supported live-order configuration. `PAPER_AUTOMATION_WORKER_ENABLED` controls only the internal paper scheduler and cannot select a broker or real funds.
+12. Keep `BROKER_DEMO_EXECUTION_ENABLED=false` except during an approved broker-demo validation window. Provision account-specific secret prefixes only on the secured broker runtime, install the optional official runtime, and follow [the broker runbook](BROKERS.md). Live order routing is hard-locked even if live read-only account credentials are configured. `PAPER_AUTOMATION_WORKER_ENABLED` controls only the internal paper scheduler and cannot select a broker or real funds.
 
 ## 3. Deployment artifacts
 
@@ -118,7 +119,9 @@ Before relying on exports for retention, verify bucket ownership, encryption, cr
 
 Order intents and research approvals are separate workflows. Only admin identities can approve a manual paper intent; linked internal automation orders can be filled only by their guarded automation cycle. Research briefs can be approved by approver/admin, and risk-policy changes remain admin-only. Policy checks cover single-name exposure and simulated cash. Approval fills against the stored reference price, updates the internal position and cash, and records `external_order_sent: false`.
 
-There is no broker adapter, FIX session, webhook, live OMS route, or credential path. Adding one requires a new security review, explicit product scope, and code changes; setting an environment variable cannot enable live trading.
+MT5 and cTrader adapters now provide a separate, guarded broker-demo order path. External demo submission is disabled by default and requires both `BROKER_DEMO_EXECUTION_ENABLED=true` and per-account routing after a fresh real connection check. Only an admin can validate and then explicitly confirm an order. Client-order-ID idempotency, atomic submission claims, unknown-outcome recovery, and reconciliation are mandatory; there is no automatic broker retry or agent route. Real-money order routing is hard-locked and cannot be enabled by configuration. See [BROKERS.md](BROKERS.md).
+
+Emergency stop disables broker-demo routing as well as internal paper automation. It does not cancel broker-side orders or liquidate broker accounts, and risk resume does not re-enable broker routing. Broker executions do not update the internal paper portfolio.
 
 ### Autonomous paper-only cycles
 
@@ -153,4 +156,4 @@ Before enabling this in a pilot, verify the UTC day/trade counters after restart
 
 ## 9. Verification boundaries in this workspace
 
-The local sandbox ran SQLite, fresh/legacy Alembic migrations, 44 backend tests, 13 frontend tests, production build, offline/adversarial evaluation, mocked provider/OIDC/webhook/S3/model transports, and 21 Chromium workflow checks. It could not reach SEC/Stooq/FRED, call a hosted model, run a live canary, run Docker, or start a real PostgreSQL server. CI is configured for PostgreSQL and Compose verification; inspect its result for the exact commit before promotion. External identity, notification, S3 retention, public-data/model quality, investment performance, and live trading are not established by these local checks. Live trading remains unimplemented and locked.
+The broker-phase sandbox ran SQLite fresh/legacy Alembic migrations, 73 backend tests, 15 frontend tests, production build, offline/adversarial evaluation, mocked provider/OIDC/webhook/S3/model/MT5/cTrader transports, and a focused 6-check Chromium broker UI pass. The earlier fullstack 25-check browser result predates broker integration. It could not reach SEC/Stooq/FRED, call a hosted model, run a live canary, run Docker, start a real PostgreSQL server, or connect a real MT5/cTrader account. CI is configured for PostgreSQL and Compose verification; inspect its result for the exact commit before promotion. External identity, notification, S3 retention, public-data/model quality, investment performance, real broker connectivity/execution/reconciliation, and live trading are not established by these local checks. Live order routing remains hard-locked.

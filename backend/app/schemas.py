@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from pydantic.alias_generators import to_camel
 
 
@@ -153,6 +153,71 @@ class PaperAutomationPolicyUpdate(BaseModel):
         if len(set(value)) != len(value):
             raise ValueError("Automation symbols must be unique")
         return value
+
+
+class BrokerAccountInput(BaseModel):
+    model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True, extra="forbid")
+
+    alias: str = Field(min_length=2, max_length=120)
+    broker: Literal["fp_markets", "ic_markets"]
+    platform: Literal["mt5", "ctrader"]
+    environment: Literal["demo", "live"] = "demo"
+    server: str = Field(default="", max_length=160)
+    credential_secret_ref: str = Field(pattern=r"^[A-Z][A-Z0-9_]{2,119}$")
+    symbol_map: dict[str, str] = Field(default_factory=dict, max_length=20)
+    max_order_volume_lots: float = Field(default=0.01, gt=0, le=100)
+    max_order_notional: float = Field(default=250, ge=10, le=100_000)
+    max_daily_orders: int = Field(default=2, ge=1, le=20)
+
+    @field_validator("alias")
+    @classmethod
+    def normalize_alias(cls, value: str) -> str:
+        normalized = " ".join(value.strip().split())
+        if len(normalized) < 2:
+            raise ValueError("Broker account alias must contain at least two characters")
+        return normalized
+
+    @field_validator("symbol_map")
+    @classmethod
+    def normalize_symbol_map(cls, value: dict[str, str]) -> dict[str, str]:
+        normalized = {key.strip().upper(): target.strip().upper() for key, target in value.items()}
+        if any(not key or not target or len(key) > 32 or len(target) > 32 for key, target in normalized.items()):
+            raise ValueError("Broker symbol mappings must contain non-empty symbols up to 32 characters")
+        return normalized
+
+    @model_validator(mode="after")
+    def validate_platform_server(self):
+        self.server = self.server.strip()
+        if self.platform == "mt5" and not self.server:
+            raise ValueError("MT5 accounts require the exact broker server")
+        if self.platform == "ctrader" and self.server:
+            raise ValueError("cTrader hosts are fixed by the demo/live environment; leave server blank")
+        return self
+
+
+class BrokerOrderValidate(BaseModel):
+    model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True, extra="forbid")
+
+    client_order_id: str = Field(pattern=r"^[A-Za-z0-9_-]{8,31}$")
+    symbol: str = Field(min_length=1, max_length=32)
+    side: Literal["buy", "sell"]
+    volume_lots: float = Field(gt=0, le=100)
+
+    @field_validator("symbol")
+    @classmethod
+    def normalize_broker_symbol(cls, value: str) -> str:
+        normalized = value.upper().strip()
+        if not normalized.replace(".", "").replace("-", "").replace("_", "").isalnum():
+            raise ValueError("Broker symbol contains unsupported characters")
+        return normalized
+
+
+class BrokerOrderSubmit(BaseModel):
+    confirmation: Literal["SEND DEMO ORDER"]
+
+
+class BrokerRoutingUpdate(BaseModel):
+    enabled: bool
 
 
 class RiskPolicyUpdate(BaseModel):
