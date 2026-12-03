@@ -5,7 +5,7 @@ import re
 
 from app.data.broker_files import TF_SECONDS, Bar, BrokerSnapshot, Quote
 from app.data.symbol_map import FP_MARKETS, IC_MARKETS
-from app.research_os import assemble, cli, compare, ledger, plans, scanner, shadow
+from app.research_os import assemble, compare, ledger, plans, scanner, shadow
 
 NOW = 1_800_000_000
 
@@ -115,8 +115,8 @@ def test_bar_archive_is_idempotent_and_skips_forming_bar(tmp_path):
     assert all(b.open_utc + 300 <= snap.written_utc for b in bars)
 
 
-def _b(t, o, h, l, c):
-    return Bar(t, o, h, l, c)
+def _b(t, o, h, low, c):
+    return Bar(t, o, h, low, c)
 
 
 def test_walk_tp_sl_ambiguous_and_expiry():
@@ -178,7 +178,7 @@ def test_compare_agree_conflict_and_runner_r(tmp_path):
 
 
 def test_end_to_end_public_json_is_safe_and_ledger_grows(tmp_path, monkeypatch):
-    sd, ctx, fp = tmp_path / "state", tmp_path / "ctx", tmp_path / "fp"
+    sd, ctx = tmp_path / "state", tmp_path / "ctx"
     ctx.mkdir()
     snap = _snap(syms=("XAUUSD", "EURUSD"))
     scan = scanner.scan_snapshot(snap, now_utc=NOW)

@@ -92,7 +92,6 @@ def compare_runner(state_dir: str, runner: dict, ledger: list[dict], outcomes_by
     with_plan = agree + conflict + neutral
     # Research OS actionable episodes in the runner's decision window: did this runner also decide that way?
     covered = total_ros = 0
-    t0 = min((d["ts"] for d in runner.get("decisions", [])), default=None)
     by_sym_dec: dict[str, list[dict]] = defaultdict(list)
     for d in runner.get("decisions", []):
         by_sym_dec[d["symbol"]].append(d)

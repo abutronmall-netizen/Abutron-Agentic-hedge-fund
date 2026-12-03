@@ -8,12 +8,12 @@ from __future__ import annotations
 
 import time
 
-from ..data.broker_files import BrokerSnapshot, utc_iso
+from ..data.broker_files import BrokerSnapshot
 from ..data.symbol_map import FP_MARKETS, IC_MARKETS
 from .compare import aggregate_by_broker, build_comparison, load_runners
 from .ledger import archive_bars, archive_span, record_scan
 from .plans import Spec, build_plan, load_specs
-from .scanner import ORDERS_SENT, build_report, public_view
+from .scanner import build_report, public_view
 from .shadow import build_track_record
 
 BROKER_KEY = {FP_MARKETS: "fp", IC_MARKETS: "ic"}
