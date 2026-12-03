@@ -1,0 +1,37 @@
+[Unit]
+Description=Abutron Research OS Phase A - read-only FP market scanner (deterministic, no orders)
+After=network.target
+
+[Service]
+Type=oneshot
+User=researchos
+Group=researchos
+Environment=ROS_FP_FILES=/var/lib/private/abutron-client-mt5-35b81a287b6a030f2f46ff426b135e6c/terminal/MQL5/Files
+Environment=PYTHONPATH=/opt/abutron-research-os/src
+Environment=PYTHONDONTWRITEBYTECODE=1
+WorkingDirectory=/opt/abutron-research-os
+RuntimeDirectory=abutron-research-os
+RuntimeDirectoryPreserve=no
+StateDirectory=abutron-research-os
+ExecStartPre=+/opt/abutron-research-os/bin/stage-feed.sh
+ExecStart=/opt/abutron-research-os/venv/bin/python -m app.research_os.cli --fp-dir /run/abutron-research-os/fp --out /var/lib/abutron-research-os/research-os.json --public-out /var/lib/abutron-research-os/market-trend.json
+ExecStartPost=+/opt/abutron-research-os/bin/publish.sh
+Nice=19
+IOSchedulingClass=idle
+CPUSchedulingPolicy=batch
+CPUQuota=25%
+MemoryMax=256M
+TimeoutStartSec=120
+NoNewPrivileges=yes
+PrivateNetwork=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX
+CapabilityBoundingSet=
+LockPersonality=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native

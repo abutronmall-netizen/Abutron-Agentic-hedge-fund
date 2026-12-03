@@ -1,0 +1,13 @@
+.ros-panel{margin:18px 0;padding:16px;border:1px solid rgba(127,127,127,.35);border-radius:10px;background:rgba(127,127,127,.06);font-size:14px}
+.ros-head{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.ros-title{margin:0;font-size:18px}
+.ros-badge{font-size:12px;padding:2px 8px;border-radius:999px;border:1px solid rgba(127,127,127,.5)}
+.ros-sub{margin:14px 0 6px;font-size:15px}
+.ros-meta,.ros-note{margin:6px 0;opacity:.8;font-size:12px}
+.ros-scroll{overflow-x:auto}
+.ros-table{border-collapse:collapse;width:100%;min-width:560px}
+.ros-table th,.ros-table td{padding:5px 8px;border-bottom:1px solid rgba(127,127,127,.2);text-align:left;white-space:nowrap}
+.ros-sym{font-weight:600}
+.ros-up,.ros-sig-buy_bias,.ros-ok{color:#1a9e55}
+.ros-down,.ros-sig-sell_bias,.ros-stale{color:#d64545}
+.ros-flat,.ros-no_data,.ros-sig-neutral{opacity:.75}

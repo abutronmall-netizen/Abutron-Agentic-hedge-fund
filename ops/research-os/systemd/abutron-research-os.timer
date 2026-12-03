@@ -1,0 +1,11 @@
+[Unit]
+Description=Abutron Research OS Phase A scan every 15 min (offset from bar closes)
+
+[Timer]
+OnCalendar=*-*-* *:07,22,37,52:00
+RandomizedDelaySec=30
+AccuracySec=30s
+Persistent=false
+
+[Install]
+WantedBy=timers.target
