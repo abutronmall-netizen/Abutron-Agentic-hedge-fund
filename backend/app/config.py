@@ -15,9 +15,25 @@ def _bool(name: str, default: bool = False) -> bool:
     return os.getenv(name, str(default)).lower() in {"1", "true", "yes", "on"}
 
 
+def normalize_database_url(url: str) -> str:
+    """Map provider URLs (Neon/Vercel/Heroku style) to the psycopg3 SQLAlchemy driver."""
+    url = url.strip()
+    for prefix in ("postgres://", "postgresql://"):
+        if url.startswith(prefix):
+            return "postgresql+psycopg://" + url[len(prefix):]
+    return url
+
+
+def _database_url() -> str:
+    raw = os.getenv("DATABASE_URL") or os.getenv("POSTGRES_URL") or f"sqlite:///{ROOT_DIR / 'abutron.db'}"
+    return normalize_database_url(raw)
+
+
 @dataclass(frozen=True)
 class Settings:
-    database_url: str = os.getenv("DATABASE_URL", f"sqlite:///{ROOT_DIR / 'abutron.db'}")
+    database_url: str = _database_url()
+    # Serverless functions (Vercel) must not hold pooled connections across invocations.
+    db_null_pool: bool = _bool("DB_NULL_POOL", bool(os.getenv("VERCEL")))
     auto_create_schema: bool = _bool("AUTO_CREATE_SCHEMA", True)
     environment: str = os.getenv("ENVIRONMENT", "development")
     data_provider: str = os.getenv("DATA_PROVIDER", "fixture")

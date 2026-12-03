@@ -4,6 +4,7 @@ from collections.abc import Generator
 
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
+from sqlalchemy.pool import NullPool
 
 from .config import settings
 
@@ -13,7 +14,8 @@ class Base(DeclarativeBase):
 
 
 connect_args = {"check_same_thread": False} if settings.database_url.startswith("sqlite") else {}
-engine = create_engine(settings.database_url, connect_args=connect_args, pool_pre_ping=True)
+engine_options = {"poolclass": NullPool} if settings.db_null_pool and not settings.database_url.startswith("sqlite") else {"pool_pre_ping": True}
+engine = create_engine(settings.database_url, connect_args=connect_args, **engine_options)
 
 if settings.database_url.startswith("sqlite"):
     @event.listens_for(engine, "connect")
