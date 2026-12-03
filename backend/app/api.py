@@ -15,6 +15,7 @@ from .schemas import (
     ApprovalCreate,
     BacktestCreate,
     CommentCreate,
+    PaperAutomationPolicyUpdate,
     PaperOrderCreate,
     PaperOrderDecision,
     ResearchRunCreate,
@@ -29,6 +30,15 @@ from .services.backtest import save_backtest
 from .services.collaboration import add_comment, compare_runs, create_task, list_comments, list_comparisons, list_tasks, save_comparison, update_task
 from .services.exports import export_audit, investment_committee_pdf
 from .services.notifications import serialize_notification
+from .services.paper_automation import (
+    get_automation_policy,
+    list_automation_runs,
+    run_automation_cycle,
+    serialize_automation_policy,
+    serialize_automation_run,
+    stop_automation,
+    update_automation_policy,
+)
 from .services.portfolio import calculate_scenarios, create_paper_order, decide_paper_order, portfolio_snapshot, serialize_order
 from .services.research import cancel_run, create_run, execute_run, get_run, list_runs, record_approval, serialize_run
 from .services.risk import emergency_stop, get_risk_policy, resume_demo, serialize_policy, update_risk_policy
@@ -57,7 +67,7 @@ def _write(db: Session, user: User, endpoint: str = "write") -> User:
 @router.get("/health")
 def health(db: Session = Depends(get_db)) -> dict[str, Any]:
     db.execute(text("SELECT 1"))
-    return {"status": "ok", "version": __version__, "database": "ready", "dataProvider": settings.data_provider, "agentProvider": settings.agent_provider, "schedulerEnabled": settings.scheduler_enabled, "durableWorker": settings.worker_enabled and not settings.job_inline_execution, "liveTrading": False, "paperExecution": "sandbox-only"}
+    return {"status": "ok", "version": __version__, "database": "ready", "dataProvider": settings.data_provider, "agentProvider": settings.agent_provider, "schedulerEnabled": settings.scheduler_enabled, "durableWorker": settings.worker_enabled and not settings.job_inline_execution, "paperAutomationWorker": settings.paper_automation_worker_enabled, "liveTrading": False, "paperExecution": "sandbox-only"}
 
 
 @router.get("/auth/session")
@@ -255,6 +265,42 @@ def review_order(order_id: str, payload: PaperOrderDecision, user: CurrentUser, 
     return serialize_order(decide_paper_order(db, order, payload.decision, payload.reason, user.actor))
 
 
+@router.get("/paper/automation/policy")
+def paper_automation_policy(user: CurrentUser, db: Session = Depends(get_db)) -> dict:
+    _read(user)
+    return serialize_automation_policy(get_automation_policy(db, user.workspace))
+
+
+@router.put("/paper/automation/policy")
+def save_paper_automation_policy(payload: PaperAutomationPolicyUpdate, user: CurrentUser, db: Session = Depends(get_db)) -> dict:
+    authorize(user, "admin")
+    check_rate_limit(db, user, "write")
+    return serialize_automation_policy(update_automation_policy(db, payload, user.actor, user.workspace))
+
+
+@router.post("/paper/automation/stop")
+def stop_paper_automation(user: CurrentUser, db: Session = Depends(get_db)) -> dict:
+    authorize(user, "admin")
+    check_rate_limit(db, user, "write")
+    return serialize_automation_policy(stop_automation(db, user.actor, user.workspace))
+
+
+@router.post("/paper/automation/run", status_code=status.HTTP_200_OK)
+def run_paper_automation(user: CurrentUser, db: Session = Depends(get_db)) -> dict:
+    authorize(user, "admin")
+    check_rate_limit(db, user, "write")
+    run = run_automation_cycle(db, user.workspace, trigger="manual", actor=user.actor)
+    if run is None:
+        raise HTTPException(status.HTTP_409_CONFLICT, "Paper automation is disabled, not due, or already leased by another worker")
+    return serialize_automation_run(run)
+
+
+@router.get("/paper/automation/runs")
+def paper_automation_runs(user: CurrentUser, limit: int = Query(default=30, ge=1, le=100), db: Session = Depends(get_db)) -> list[dict]:
+    _read(user)
+    return [serialize_automation_run(run) for run in list_automation_runs(db, user.workspace, limit)]
+
+
 @router.get("/risk/policy")
 def risk_policy(user: CurrentUser, db: Session = Depends(get_db)) -> dict:
     _read(user)
@@ -307,4 +353,4 @@ def create_audit_export(user: CurrentUser, db: Session = Depends(get_db)) -> dic
 @router.get("/system/config")
 def public_config(user: CurrentUser) -> dict:
     _read(user)
-    return {"dataProvider": settings.data_provider, "agentProvider": settings.agent_provider, "model": settings.model_name, "authMode": settings.auth_mode, "scheduler": {"enabled": settings.scheduler_enabled, "timeUtc": settings.scheduler_time_utc, "tickers": settings.scheduler_tickers}, "capabilities": {"liveTrading": False, "paperTrading": True, "externalOrderRoute": False, "realTimeMarketData": False, "durableJobs": True, "externalAuditConfigured": bool(settings.audit_export_s3_bucket), "notificationsConfigured": bool(settings.notification_webhook_url and settings.notification_webhook_secret)}}
+    return {"dataProvider": settings.data_provider, "agentProvider": settings.agent_provider, "model": settings.model_name, "authMode": settings.auth_mode, "scheduler": {"enabled": settings.scheduler_enabled, "timeUtc": settings.scheduler_time_utc, "tickers": settings.scheduler_tickers}, "capabilities": {"liveTrading": False, "paperTrading": True, "externalOrderRoute": False, "realTimeMarketData": False, "durableJobs": True, "autonomousPaperTrading": True, "paperAutomationWorker": settings.paper_automation_worker_enabled, "brokerDemoConnected": False, "externalAuditConfigured": bool(settings.audit_export_s3_bucket), "notificationsConfigured": bool(settings.notification_webhook_url and settings.notification_webhook_secret)}}

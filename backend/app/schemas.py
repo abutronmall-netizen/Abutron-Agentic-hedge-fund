@@ -137,6 +137,24 @@ class ReviewTaskUpdate(BaseModel):
     status: Literal["open", "in_progress", "blocked", "done"]
 
 
+class PaperAutomationPolicyUpdate(BaseModel):
+    model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True, extra="forbid")
+
+    enabled: bool = False
+    strategy: Literal["momentum", "mean_reversion"] = "momentum"
+    symbols: list[Literal["NVDA", "MSFT", "AVGO"]] = Field(default_factory=lambda: ["NVDA", "MSFT", "AVGO"], min_length=1, max_length=3)
+    max_order_notional: float = Field(default=250, ge=10, le=10_000)
+    max_trades_per_day: int = Field(default=2, ge=1, le=20)
+    interval_seconds: int = Field(default=300, ge=30, le=3600)
+
+    @field_validator("symbols")
+    @classmethod
+    def unique_symbols(cls, value: list[str]) -> list[str]:
+        if len(set(value)) != len(value):
+            raise ValueError("Automation symbols must be unique")
+        return value
+
+
 class RiskPolicyUpdate(BaseModel):
     model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True, extra="forbid")
 

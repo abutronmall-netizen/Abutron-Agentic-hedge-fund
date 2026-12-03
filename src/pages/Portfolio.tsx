@@ -5,6 +5,7 @@ import { PerformanceChart } from '../components/PerformanceChart'
 import { calculateScenarioImpact, navImpactThousands } from '../portfolioMath'
 import { api, type ApiPaperOrder, type ApiPortfolio, type ApiScenario } from '../api'
 import { PaperOrderModal } from '../components/PaperOrderModal'
+import { PaperAutomationPanel } from '../components/PaperAutomationPanel'
 
 interface Position {
   symbol: string
@@ -81,6 +82,11 @@ export function Portfolio({ onToast, onReview }: { onToast: (message: string) =>
   const refreshBook = async () => {
     try { setServerBook(await api.portfolio()) } catch (error) { setApiError((error as Error).message) }
   }
+  const refreshPaperState = async () => {
+    const [book, paperOrders] = await Promise.all([api.portfolio(), api.paperOrders()])
+    setServerBook(book)
+    setOrders(paperOrders)
+  }
   const reviewOrder = async (order: ApiPaperOrder, decision: 'approve' | 'reject') => {
     setApiError('')
     try {
@@ -129,8 +135,10 @@ export function Portfolio({ onToast, onReview }: { onToast: (message: string) =>
       <section className="card exception-card"><div className="card-header"><div><div className="card-title">Review queue</div><p>Human-owned exceptions</p></div><span className="status-badge status-badge--rejected">2 OPEN</span></div><button onClick={() => onReview('NVDA')}><span className="exception-icon"><AlertTriangle size={15} /></span><div><strong>Issuer limit proximity</strong><p>NVDA · {(positions.find((position) => position.symbol === 'NVDA')?.weight ?? 0).toFixed(1)}% of 5.0% ceiling</p></div><ChevronRight size={14} /></button><button onClick={() => onReview('AVGO')}><span className="exception-icon exception-icon--review"><Bot size={15} /></span><div><strong>Agent disagreement</strong><p>AVGO · Fundamental vs. sentiment</p></div><ChevronRight size={14} /></button><div className="exception-policy"><ShieldCheck size={12} />Exceptions cannot be self-approved by an agent.</div></section></aside>
     </div>
 
+    <PaperAutomationPanel onChanged={refreshPaperState} onToast={onToast} />
+
     <section className="card paper-orders-card"><div className="card-header"><div><div className="card-title">Sandbox order intents</div><p>Policy check → human approval → internal demo fill. No broker connection exists.</p></div><button className="button button--secondary" disabled={backend !== 'online'} onClick={() => setOrderSymbol('NVDA')}><WalletCards size={13} />New order intent</button></div>
-      {orders.length ? <div className="strategy-table-wrap"><table className="data-table paper-orders-table"><thead><tr><th>ORDER</th><th>INTENT</th><th>REFERENCE</th><th>STATUS</th><th>ACTOR</th><th>HUMAN DECISION</th></tr></thead><tbody>{orders.map((order) => <tr key={order.id}><td><strong className="mono">{order.id}</strong><small className="table-subline">{new Date(order.createdAt).toLocaleString()}</small></td><td>{order.side.toUpperCase()} {order.quantity} <strong>{order.symbol}</strong></td><td className="mono">${order.referencePrice.toFixed(2)}</td><td><span className={`order-status order-status--${order.status}`}>{order.status.replaceAll('_', ' ')}</span><small className="table-subline">{order.reason}</small></td><td>{order.approvedBy || order.createdBy}<small className="table-subline">{order.demoOnly ? 'Sandbox only' : 'Invalid route'}</small></td><td>{order.status === 'pending_approval' ? <div className="order-review-actions"><button className="button button--secondary" onClick={() => reviewOrder(order, 'reject')}>Reject</button><button className="button button--primary" onClick={() => reviewOrder(order, 'approve')}><UserCheck size={12} />Approve sandbox fill</button></div> : <span className="position-ok"><Check size={12} />Decision recorded</span>}</td></tr>)}</tbody></table></div> : <div className="orders-empty"><CircleDashed size={20} /><div><strong>No paper order intents</strong><p>Create an intent to test the approval-gated sandbox workflow. Submission alone never changes the ledger.</p></div></div>}
+      {orders.length ? <div className="strategy-table-wrap"><table className="data-table paper-orders-table"><thead><tr><th>ORDER</th><th>INTENT</th><th>REFERENCE</th><th>STATUS</th><th>ACTOR</th><th>HUMAN DECISION</th></tr></thead><tbody>{orders.map((order) => <tr key={order.id}><td><strong className="mono">{order.id}</strong><small className="table-subline">{new Date(order.createdAt).toLocaleString()}</small></td><td>{order.side.toUpperCase()} {order.quantity} <strong>{order.symbol}</strong></td><td className="mono">${order.referencePrice.toFixed(2)}</td><td><span className={`order-status order-status--${order.status}`}>{order.status.replaceAll('_', ' ')}</span><small className="table-subline">{order.reason}</small></td><td>{order.approvedBy || order.createdBy}<small className="table-subline">{order.automationRunId ? `Autonomous paper · ${order.automationRunId}` : order.demoOnly ? 'Human-admin · sandbox only' : 'Invalid route'}</small></td><td>{order.status === 'pending_approval' && !order.automationRunId ? <div className="order-review-actions"><button className="button button--secondary" onClick={() => reviewOrder(order, 'reject')}>Reject</button><button className="button button--primary" onClick={() => reviewOrder(order, 'approve')}><UserCheck size={12} />Approve sandbox fill</button></div> : <span className={order.status === 'pending_approval' ? 'position-warning' : 'position-ok'}>{order.status === 'pending_approval' && order.automationRunId ? 'Automation recovery required' : <><Check size={12} />Decision recorded</>}</span>}</td></tr>)}</tbody></table></div> : <div className="orders-empty"><CircleDashed size={20} /><div><strong>No paper order intents</strong><p>Create an intent to test the approval-gated sandbox workflow. Submission alone never changes the ledger.</p></div></div>}
       <div className="table-footer"><span><ShieldCheck size={12} />Only administrators can approve; every fill remains inside the simulated book.</span><span>{backend === 'online' ? 'PERSISTENT API' : 'OFFLINE'}</span></div>
     </section>
 

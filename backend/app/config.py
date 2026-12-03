@@ -29,6 +29,12 @@ def _database_url() -> str:
     return normalize_database_url(raw)
 
 
+def _paper_automation_worker_enabled() -> bool:
+    # Serverless invocations cannot provide a continuous scheduler. Manual
+    # paper cycles remain available; long-running deployments may enable it.
+    return False if os.getenv("VERCEL") else _bool("PAPER_AUTOMATION_WORKER_ENABLED", True)
+
+
 @dataclass(frozen=True)
 class Settings:
     database_url: str = _database_url()
@@ -58,6 +64,9 @@ class Settings:
     worker_poll_seconds: float = float(os.getenv("WORKER_POLL_SECONDS", "0.5"))
     job_lock_timeout_seconds: int = int(os.getenv("JOB_LOCK_TIMEOUT_SECONDS", "600"))
     job_inline_execution: bool = _bool("JOB_INLINE_EXECUTION", False)
+    paper_automation_worker_enabled: bool = _paper_automation_worker_enabled()
+    paper_automation_poll_seconds: float = float(os.getenv("PAPER_AUTOMATION_POLL_SECONDS", "1"))
+    paper_automation_lease_seconds: int = int(os.getenv("PAPER_AUTOMATION_LEASE_SECONDS", "120"))
     notification_webhook_url: str = os.getenv("NOTIFICATION_WEBHOOK_URL", "")
     notification_webhook_secret: str = os.getenv("NOTIFICATION_WEBHOOK_SECRET", "")
     rate_limit_read_per_minute: int = int(os.getenv("RATE_LIMIT_READ_PER_MINUTE", "240"))

@@ -3,7 +3,7 @@ from __future__ import annotations
 from sqlalchemy.orm import Session
 
 from ..audit import append_audit
-from ..models import PaperPosition, RiskPolicy
+from ..models import PaperAutomationPolicy, PaperPosition, RiskPolicy
 from ..schemas import RiskPolicyUpdate
 from .portfolio import NAV_DOLLARS, _position
 
@@ -41,6 +41,14 @@ def update_risk_policy(db: Session, payload: RiskPolicyUpdate, actor: str, works
 
 def emergency_stop(db: Session, actor: str, workspace: str = "alpha-lab") -> RiskPolicy:
     policy = get_risk_policy(db, workspace)
+    automation = db.get(PaperAutomationPolicy, workspace)
+    if automation and automation.enabled:
+        automation.enabled = False
+        automation.lease_owner = None
+        automation.lease_expires_at = None
+        automation.updated_by = actor
+        append_audit(db, "paper.automation_emergency_stopped", actor, payload={"external_order_sent": False}, workspace=workspace)
+        db.commit()
     liquidated = []
     if not policy.strategies_paused:
         for position in db.query(PaperPosition).filter(PaperPosition.workspace == workspace, PaperPosition.symbol != "CASH").all():

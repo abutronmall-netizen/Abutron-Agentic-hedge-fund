@@ -3,7 +3,8 @@
 Vercel serves the Vite build as static files and routes /api/*, /metrics and the
 FastAPI docs to this ASGI app (see vercel.json). Run research jobs inline on this
 platform (JOB_INLINE_EXECUTION=true, WORKER_ENABLED=false): there is no
-long-running worker process on serverless functions.
+long-running research or paper-automation worker on serverless functions.
+Admins can still trigger explicit, persistent internal paper cycles.
 """
 from __future__ import annotations
 

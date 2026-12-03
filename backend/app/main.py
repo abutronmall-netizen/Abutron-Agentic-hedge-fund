@@ -19,6 +19,7 @@ from .api import router
 from .config import settings
 from .db import SessionLocal, init_db
 from .services.jobs import recover_interrupted_jobs, worker_loop
+from .services.paper_automation import automation_worker_loop, recover_interrupted_automation
 from .services.portfolio import ensure_demo_portfolio
 from .services.risk import get_risk_policy
 from .services.scheduler import scheduler_loop
@@ -56,13 +57,15 @@ async def lifespan(_app: FastAPI):
         ensure_demo_portfolio(db)
         get_risk_policy(db)
         recover_interrupted_jobs(db)
+        recover_interrupted_automation(db)
     finally:
         db.close()
     scheduler_task = asyncio.create_task(scheduler_loop()) if settings.scheduler_enabled else None
     worker_task = asyncio.create_task(worker_loop()) if settings.worker_enabled and not settings.job_inline_execution else None
+    automation_task = asyncio.create_task(automation_worker_loop()) if settings.paper_automation_worker_enabled else None
     logger.info("Abutron backend started", extra={"fields": {"version": __version__, "data_provider": settings.data_provider, "agent_provider": settings.agent_provider, "live_trading": False}})
     yield
-    for task in (scheduler_task, worker_task):
+    for task in (scheduler_task, worker_task, automation_task):
         if task:
             task.cancel()
             try:
@@ -71,7 +74,7 @@ async def lifespan(_app: FastAPI):
                 pass
 
 
-app = FastAPI(title="Abutron Research API", version=__version__, description="Research-only multi-agent and quantitative research API. No live order route.", lifespan=lifespan)
+app = FastAPI(title="Abutron Research API", version=__version__, description="Research and internal paper-automation API. No broker or live order route.", lifespan=lifespan)
 
 
 @app.middleware("http")

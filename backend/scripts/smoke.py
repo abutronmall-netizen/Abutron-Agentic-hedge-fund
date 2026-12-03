@@ -8,12 +8,13 @@ import urllib.error
 import urllib.request
 
 
-def request(base_url: str, path: str, payload: dict | None = None) -> dict:
+def request(base_url: str, path: str, payload: dict | None = None, method: str | None = None) -> dict:
     body = json.dumps(payload).encode() if payload is not None else None
+    method = method or ("POST" if body is not None else "GET")
     headers = {"Content-Type": "application/json"}
     if os.getenv("ABUTRON_ADMIN_KEY"):
         headers["X-API-Key"] = os.environ["ABUTRON_ADMIN_KEY"]
-    req = urllib.request.Request(f"{base_url.rstrip('/')}{path}", data=body, headers=headers)
+    req = urllib.request.Request(f"{base_url.rstrip('/')}{path}", data=body, headers=headers, method=method)
     try:
         with urllib.request.urlopen(req, timeout=20) as response:
             return json.load(response)
@@ -38,9 +39,18 @@ def main() -> int:
     assert run["status"] == "succeeded", f"Research smoke did not complete: {run.get('error') or run['status']}"
     assert len(run["agents"]) == 6 and all(agent["status"] == "complete" for agent in run["agents"])
     assert run["sources"] and all(len(source["content_hash"]) == 64 for source in run["sources"])
+    policy = request(args.base_url, "/api/v1/paper/automation/policy", {"enabled": True, "strategy": "momentum", "symbols": ["NVDA", "MSFT", "AVGO"], "maxOrderNotional": 250, "maxTradesPerDay": 2, "intervalSeconds": 300}, method="PUT")
+    assert policy["enabled"] is True and policy["liveTrading"] is False and policy["brokerDemoConnected"] is False
+    automation = request(args.base_url, "/api/v1/paper/automation/run", {})
+    assert automation["status"] == "completed" and automation["externalOrderSent"] is False
+    assert len(automation["decisions"]) == 3 and len(automation["orderIds"]) <= 2
+    assert all(decision["status"] != "executed_sandbox" for decision in automation["decisions"]) or automation["orderIds"]
+    assert all(decision["externalOrderSent"] is False and decision["reason"] for decision in automation["decisions"])
+    stopped = request(args.base_url, "/api/v1/paper/automation/stop", {})
+    assert stopped["enabled"] is False and stopped["leaseActive"] is False
     audit = request(args.base_url, "/api/v1/audit/verify")
     assert audit["valid"] is True and audit["algorithm"] == "sha256-append-only-chain-v2"
-    print(json.dumps({"passed": True, "runId": run["id"], "specialists": 6, "sources": len(run["sources"]), "auditVerified": True, "externalOrderSent": False}))
+    print(json.dumps({"passed": True, "runId": run["id"], "specialists": 6, "sources": len(run["sources"]), "automationRunId": automation["id"], "automationDecisions": len(automation["decisions"]), "automationOrders": len(automation["orderIds"]), "automationStopped": True, "auditVerified": True, "externalOrderSent": False}))
     return 0
 
 

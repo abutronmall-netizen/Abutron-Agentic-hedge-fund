@@ -47,12 +47,12 @@ export interface ApiResearchRun {
 }
 export interface ApiHealth {
   status: string; version: string; database: string; dataProvider: string; agentProvider: string
-  schedulerEnabled: boolean; durableWorker: boolean; liveTrading: boolean; paperExecution: string
+  schedulerEnabled: boolean; durableWorker: boolean; paperAutomationWorker: boolean; liveTrading: boolean; paperExecution: string
 }
 export interface ApiSystemConfig {
   dataProvider: string; agentProvider: string; model: string; authMode: string
   scheduler: { enabled: boolean; timeUtc: string; tickers: string[] }
-  capabilities: { liveTrading: boolean; paperTrading: boolean; externalOrderRoute: boolean; realTimeMarketData: boolean; durableJobs: boolean; externalAuditConfigured: boolean; notificationsConfigured: boolean }
+  capabilities: { liveTrading: boolean; paperTrading: boolean; externalOrderRoute: boolean; realTimeMarketData: boolean; durableJobs: boolean; autonomousPaperTrading: boolean; paperAutomationWorker: boolean; brokerDemoConnected: boolean; externalAuditConfigured: boolean; notificationsConfigured: boolean }
 }
 export interface ApiPosition {
   symbol: string; name: string; quantity: number; averagePrice: number; referencePrice: number
@@ -65,7 +65,7 @@ export interface ApiPortfolio {
 }
 export interface ApiPaperOrder {
   id: string; symbol: string; side: 'buy' | 'sell'; quantity: number; referencePrice: number; status: string
-  reason: string; createdBy: string; approvedBy: string | null; rejectionReason: string | null; demoOnly: boolean
+  reason: string; createdBy: string; approvedBy: string | null; rejectionReason: string | null; automationRunId: string | null; approvalType: 'autonomous-paper' | 'human-admin'; demoOnly: boolean
   createdAt: string; approvedAt: string | null; executedAt: string | null
 }
 export interface ApiRiskPolicy {
@@ -83,6 +83,23 @@ export interface ApiReviewTask { id: string; runId: string; title: string; descr
 export interface ApiNotification { id: number; eventType: string; title: string; body: string; runId: string | null; channel: string; status: string; readAt: string | null; createdAt: string; lastError: string | null }
 export interface ApiRunComparison { id: string; name: string; leftRunId: string; rightRunId: string; createdBy: string; createdAt: string; result: { tickers: string[]; snapshots: string[]; costDeltaUsd: number; warning: string; metricChanges: { label: string; left: string | null; right: string | null }[]; agentChanges: { role: string; leftStance: string | null; rightStance: string | null; confidenceDelta: number | null; summaryChanged: boolean }[] } }
 export interface ApiAuditExport { id: string; location: string; sha256: string; eventCount: number; chainHead: string; createdAt: string }
+export interface ApiAutomationPolicyInput {
+  enabled: boolean; strategy: 'momentum' | 'mean_reversion'; symbols: ('NVDA' | 'MSFT' | 'AVGO')[]
+  maxOrderNotional: number; maxTradesPerDay: number; intervalSeconds: number
+}
+export interface ApiAutomationPolicy extends ApiAutomationPolicyInput {
+  workspace: string; nextRunAt: string; leaseActive: boolean; lastError: string | null; version: number; updatedBy: string; updatedAt: string
+  workerAvailable: boolean; signalSource: string; executionScope: 'internal-paper-simulation'; brokerDemoConnected: false; liveTrading: false
+}
+export interface ApiAutomationDecision {
+  symbol: string; signal: 'buy' | 'sell' | 'hold' | 'blocked'; status: string; reason: string
+  orderId?: string; quantity?: number; referencePrice?: number; notional?: number; dayChangePct?: number; externalOrderSent: false
+}
+export interface ApiAutomationRun {
+  id: string; workspace: string; policyVersion: number; trigger: 'manual' | 'scheduled'; strategy: string; status: string
+  decisions: ApiAutomationDecision[]; orderIds: string[]; actor: string; error: string | null; externalOrderSent: false
+  createdAt: string; completedAt: string | null
+}
 
 export const api = {
   health: () => request<ApiHealth>('/health'),
@@ -110,6 +127,11 @@ export const api = {
   paperOrders: () => request<ApiPaperOrder[]>('/paper/orders'),
   createPaperOrder: (symbol: string, side: 'buy' | 'sell', quantity: number) => request<ApiPaperOrder>('/paper/orders', { method: 'POST', body: JSON.stringify({ symbol, side, quantity }) }),
   decidePaperOrder: (id: string, decision: 'approve' | 'reject', reason: string) => request<ApiPaperOrder>(`/paper/orders/${encodeURIComponent(id)}/decision`, { method: 'POST', body: JSON.stringify({ decision, reason }) }),
+  paperAutomationPolicy: () => request<ApiAutomationPolicy>('/paper/automation/policy'),
+  savePaperAutomationPolicy: (input: ApiAutomationPolicyInput) => request<ApiAutomationPolicy>('/paper/automation/policy', { method: 'PUT', body: JSON.stringify(input) }),
+  stopPaperAutomation: () => request<ApiAutomationPolicy>('/paper/automation/stop', { method: 'POST', body: '{}' }),
+  runPaperAutomation: () => request<ApiAutomationRun>('/paper/automation/run', { method: 'POST', body: '{}' }),
+  paperAutomationRuns: () => request<ApiAutomationRun[]>('/paper/automation/runs'),
   riskPolicy: () => request<ApiRiskPolicy>('/risk/policy'),
   saveRiskPolicy: (settings: import('./types').RiskSettings) => request<ApiRiskPolicy>('/risk/policy', { method: 'PUT', body: JSON.stringify(settings) }),
   emergencyStop: () => request<ApiRiskPolicy>('/risk/emergency-stop', { method: 'POST', body: '{}' }),

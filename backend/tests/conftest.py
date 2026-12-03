@@ -14,6 +14,7 @@ os.environ["ABUTRON_ADMIN_KEY"] = ""
 os.environ["SCHEDULER_ENABLED"] = "false"
 os.environ["WORKER_ENABLED"] = "false"
 os.environ["JOB_INLINE_EXECUTION"] = "true"
+os.environ["PAPER_AUTOMATION_WORKER_ENABLED"] = "false"
 
 import pytest
 from fastapi.testclient import TestClient

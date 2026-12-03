@@ -188,10 +188,49 @@ class PaperOrder(Base):
     created_by: Mapped[str] = mapped_column(String(120))
     approved_by: Mapped[str | None] = mapped_column(String(120), nullable=True)
     rejection_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    automation_run_id: Mapped[str | None] = mapped_column(String(40), nullable=True, index=True)
     demo_only: Mapped[bool] = mapped_column(Boolean, default=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     executed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class PaperAutomationPolicy(Base):
+    __tablename__ = "paper_automation_policies"
+
+    workspace: Mapped[str] = mapped_column(String(80), primary_key=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    strategy: Mapped[str] = mapped_column(String(30), default="momentum")
+    symbols: Mapped[list] = mapped_column(JSON, default=lambda: ["NVDA", "MSFT", "AVGO"])
+    max_order_notional: Mapped[float] = mapped_column(Float, default=250)
+    max_trades_per_day: Mapped[int] = mapped_column(Integer, default=2)
+    interval_seconds: Mapped[int] = mapped_column(Integer, default=300)
+    next_run_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+    lease_owner: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    updated_by: Mapped[str] = mapped_column(String(120), default="system:bootstrap")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
+class PaperAutomationRun(Base):
+    __tablename__ = "paper_automation_runs"
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    workspace: Mapped[str] = mapped_column(String(80), index=True)
+    policy_version: Mapped[int] = mapped_column(Integer)
+    trigger: Mapped[str] = mapped_column(String(20))
+    strategy: Mapped[str] = mapped_column(String(30))
+    status: Mapped[str] = mapped_column(String(30), index=True)
+    decisions: Mapped[list] = mapped_column(JSON, default=list)
+    order_ids: Mapped[list] = mapped_column(JSON, default=list)
+    actor: Mapped[str] = mapped_column(String(120))
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    external_order_sent: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class SchedulerLock(Base):

@@ -2,7 +2,7 @@
 
 A research-first investment workspace with a React/TypeScript frontend and a persistent FastAPI backend. Abutron coordinates bounded specialist research, hashed evidence snapshots, reproducible experiments, human approvals, deterministic portfolio scenarios, and sandbox-only paper orders.
 
-> **Safety boundary:** there is no brokerage integration and no live-order route. Demo market series and company fixtures are illustrative. Nothing here is investment advice or evidence of future performance. A research approval never creates an order; a paper-order approval can only update the internal simulated ledger.
+> **Safety boundary:** there is no brokerage integration and no live-order route. Demo market series and company fixtures are illustrative. Nothing here is investment advice or evidence of future performance. A research approval never creates an order; manual paper-order approval and explicitly enabled paper automation can only update the internal simulated ledger.
 
 ## Implemented capabilities
 
@@ -51,10 +51,22 @@ The engine does not optimize parameters on the holdout. Repeated manual tuning o
 - Only admin identities can approve an order. Every fill records `external_order_sent: false`.
 - Offline fixtures remain clearly separated from persistent API state.
 
+### Autonomous internal paper trading
+
+- A separate, admin-controlled policy can autonomously execute **paper-only simulated fills**. It does not bypass or replace the manual intent/approval workflow.
+- Automation is disabled by default. Default caps are two executed trades per UTC day, $250 notional per order, and a 300-second cycle interval; admins may configure lower or bounded higher limits.
+- Signals use the recorded NVDA/MSFT/AVGO fixture price series and the selected momentum or mean-reversion rule. This is not a broker feed, model forecast, or investment recommendation.
+- Every cycle records a persistent run ID and an explicit decision for every configured symbol: executed, held, skipped, rejected, or blocked, with the triggering move, risk reason, quantity, and reference price where applicable.
+- A workspace-scoped database lease prevents concurrent cycles. The worker executes only due enabled policies, while an admin can explicitly run a manual cycle. Worker availability is reported honestly in the UI. Startup recovery preserves prior fills, reconciles stale run/order lineage, rejects unfinished intents, and leaves healthy leases on other replicas untouched.
+- Existing position limits, cash and daily-loss controls, stale-order rejection, and emergency halt remain mandatory. Emergency stop disables automation and clears its lease; resuming normal risk controls does not re-enable it.
+- Automation orders are marked `autonomous-paper`, retain their run lineage, and may be filled only by their linked internal cycle. They cannot be human-approved through the manual order endpoint. Every run records `external_order_sent: false`.
+- There is **no FP Markets or IC Markets connection**, no broker-hosted demo account, no live-funds route, and no endpoint for external orders. The UI explicitly labels this execution as an internal simulation.
+- Configuration APIs and stop/run controls are admin-only. Researchers and viewers may read policy/history; every configuration, execution, rejection, and stop writes the workspace audit chain and creates a notification.
+
 ### Controls and operations
 
 - Persistent risk policy controlling backtest Sharpe/drawdown gates, single-name order limits, daily-loss order blocking, and optional 2× turnover-cost validation.
-- Admin-only emergency stop that liquidates only internal paper positions, moves the demo book to cash, and blocks new intents until explicit resume; liquidations are not silently restored.
+- Admin-only emergency stop that disables autonomous paper trading, liquidates only internal paper positions, moves the demo book to cash, and blocks new intents until explicit resume; liquidations are not silently restored and risk resume does not re-enable automation.
 - OIDC bearer authentication using issuer/audience/signature/expiry validation, workspace allowlists, and highest-recognized-role group mapping; development-only demo identities and researcher/admin API-key compatibility remain available.
 - Workspace isolation across research, collaboration, backtests, policies, positions, orders, notifications, jobs, and audit exports. Persistent atomic rate limits cover reads, writes, and research starts.
 - Browser-session API key, OIDC bearer token, and demo workspace entry in Workspace Settings; credentials are stored in `sessionStorage`, not localStorage or source code. The UI does not implement an OIDC redirect/PKCE client.
@@ -116,6 +128,12 @@ AUTO_CREATE_SCHEMA=false
 
 The container runs `alembic upgrade head` before Uvicorn starts. Durable jobs run in the API worker by default (`WORKER_ENABLED=true`, `JOB_INLINE_EXECUTION=false`). Keep scheduler execution on one replica as an operational safeguard even though a database lock is present; run migrations as one controlled job. Put the API behind TLS and an organization-approved identity/network layer before exposing it to users.
 
+## Vercel + managed PostgreSQL
+
+`vercel.json` serves the Vite build and routes API requests to `api/index.py`; `requirements.txt` contains the Python function dependencies. Configure `DATABASE_URL` or `POSTGRES_URL` with a managed PostgreSQL database such as Neon. Provider-style `postgres://` and `postgresql://` URLs are normalized to the psycopg driver, and Vercel uses `NullPool` by default.
+
+`bash scripts/vercel-build.sh` compiles the frontend and runs `alembic upgrade head` using `DATABASE_URL_UNPOOLED`, `POSTGRES_URL_NON_POOLING`, `DATABASE_URL`, or `POSTGRES_URL`; it refuses deployment when no database URL is present. Set `AUTO_CREATE_SCHEMA=false`, production authentication, `JOB_INLINE_EXECUTION=true`, and `WORKER_ENABLED=false`, and avoid concurrent migration/deploy jobs. Vercel has no continuous application worker: the paper automation scheduler is forcibly disabled there even if its environment flag is true. The UI reports **manual cycles only**; an admin can still explicitly run a persistent internal paper cycle. This configuration does not connect FP Markets, IC Markets, broker-hosted demo accounts, or real funds. No hosted Vercel/Neon deployment result is implied by these files.
+
 ## Authentication and collaboration
 
 For an OIDC pilot, configure the server and put the UI behind your organization's approved PKCE/token flow:
@@ -165,6 +183,18 @@ AGENT_PROVIDER=openai
 
 `AGENT_PROVIDER=deterministic` also works in public mode, but produces deliberately generic evidence-review summaries, not LLM analysis. No news vendor is configured, so sentiment abstains. Outbound access to SEC, Stooq, and FRED must be allowed by your deployment environment.
 
+## Autonomous paper operation
+
+On long-running deployments, the background paper worker is available by default, but it does nothing until an admin explicitly enables a workspace policy. Vercel/serverless deployments are manual-cycle-only:
+
+```dotenv
+PAPER_AUTOMATION_WORKER_ENABLED=true
+```
+
+In **Portfolio → Autonomous paper trading**, configure the fixture strategy/symbols, order-notional cap, UTC daily trade cap, and interval. Select **Enable automation**, then optionally **Run paper cycle now**. The persistent decision ledger records each symbol's outcome and the exact absence of an external order. **Stop automation** only disables the autonomous worker policy; ordinary manually approved paper orders remain available.
+
+For one-shot CLI smoke/testing, call `run_due_automation_once()` from `app.services.paper_automation`; it executes only due enabled policies and uses the same lease and risk controls as the background worker. Do not run more application replicas than your operational database/audit design supports. These controls are paper-only and do not constitute a production real-money execution system.
+
 ## Scheduler
 
 ```dotenv
@@ -208,10 +238,10 @@ cd backend && ../.venv/bin/python -m scripts.evaluate
 Latest local verification:
 
 - Frontend production build passed; 13/13 Vitest tests passed.
-- Backend 44/44 pytest tests passed; Ruff passed, including atomic concurrent rate-limit coverage.
+- Backend 60/60 pytest tests passed; Ruff passed, including atomic concurrent rate-limit, autonomous-paper lease/stop, workspace-isolation, interrupted-run recovery, and serverless-worker guard coverage.
 - Offline evaluation passed all specialist, abstention/backtest, and 13/13 adversarial cases. This is isolated/mock evidence, not live-model or investment-performance evidence.
 - Fresh Alembic migration matched the models; legacy upgrade/backfill, hash-v1 preservation, job requeueing, and unsafe v2 downgrade refusal passed.
-- Chromium end-to-end suite passed 21 checks covering research, approvals, source hashes, JSON/PDF exports, collaboration, comparisons, notifications, sandbox orders, scenarios, backtests, persistent risk edits, emergency-stop confirmation, audit verification, explicit unconfigured-S3 refusal, navigation persistence, mobile overflow, and unexpected browser/HTTP errors.
+- Chromium end-to-end suite passed 25 checks covering research, approvals, source hashes, JSON/PDF exports, collaboration, comparisons, notifications, manual sandbox orders, scheduled autonomous paper fills, daily-cap skips, explicit automation stop, scenarios, backtests, persistent risk edits, emergency-stop confirmation, audit verification, explicit unconfigured-S3 refusal, navigation persistence, mobile overflow, and unexpected browser/HTTP errors.
 - Public provider, OIDC, webhook, S3, and OpenAI-compatible transports were tested with isolated/mocked responses. No live SEC/Stooq/FRED request, hosted-model call, live canary, container build, or local PostgreSQL server run was possible in this sandbox. CI is configured to exercise PostgreSQL and Compose; its remote result is tracked separately.
 
 ## Project layout

@@ -7,6 +7,8 @@
 | Offline fixture | Illustrative hashed fixtures | Deterministic reference | SQLite or PostgreSQL | Product evaluation, CI, development |
 | Public deterministic | SEC / Stooq / FRED snapshots | Deterministic generic review | SQLite or PostgreSQL | Adapter testing without model cost |
 | Public model | SEC / Stooq / FRED snapshots | OpenAI-compatible endpoint | PostgreSQL recommended | Controlled research pilot |
+| Autonomous paper | Recorded fixture prices | Momentum / mean-reversion fixtures | SQLite or PostgreSQL | Explicitly enabled internal simulation |
+| Broker-hosted demo | **Not connected** | **Not applicable** | **No FP Markets / IC Markets account** | Deliberately unavailable |
 | Live trading | **Not implemented** | **Not implemented** | **No route** | Deliberately unavailable |
 
 The UI must not be used to infer which mode produced a result without checking the run's provider metadata. Every persisted run stores its provider, model, snapshot, source hashes, and tool traces.
@@ -24,7 +26,7 @@ The UI must not be used to infer which mode produced a result without checking t
 9. Keep scheduler execution on one replica as an operational safeguard even though PostgreSQL advisory/SQLite database locks and duplicate checks are implemented. Durable jobs use bounded leases and PostgreSQL `SKIP LOCKED`.
 10. Back up PostgreSQL and test restoration. Audit hashes do not replace backups or WORM storage. If external audit export is enabled, configure and independently verify the S3 bucket policy/Object Lock; application retention metadata is not enforcement.
 11. Scrape `/metrics` only on an approved observability network. Add authentication at the proxy if required by policy.
-12. Keep live brokerage credentials out of the environment. There is no supported live-order configuration.
+12. Keep live brokerage credentials out of the environment. There is no supported live-order configuration. `PAPER_AUTOMATION_WORKER_ENABLED` controls only the internal paper scheduler and cannot select a broker or real funds.
 
 ## 3. Deployment artifacts
 
@@ -98,7 +100,7 @@ The chain covers event type, workspace, actor, run ID, payload, previous hash, h
 
 If verification fails:
 
-1. Stop research and paper-order writes.
+1. Stop research, manual paper-order writes, and autonomous paper policies.
 2. Preserve the database and logs for investigation; do not rewrite events to repair the chain.
 3. Check for out-of-band database access, restore/test procedures, and unauthorized credentials.
 4. Restore from a known-good backup only under the organization's incident process.
@@ -112,11 +114,30 @@ Before relying on exports for retention, verify bucket ownership, encryption, cr
 
 ## 7. Risk policy and paper-order safety
 
-`GET /api/v1/risk/policy` is researcher-readable. `PUT /risk/policy`, `POST /risk/emergency-stop`, and `POST /risk/resume` require admin. Policy changes affect new backtests and order intents; unseen-data validation and demo-only routing cannot be disabled. Emergency stop liquidates internal positions at reference prices, moves the book to cash, and blocks new intents. Resume does not restore liquidated positions.
+`GET /api/v1/risk/policy` is researcher-readable. `PUT /risk/policy`, `POST /risk/emergency-stop`, and `POST /risk/resume` require admin. Policy changes affect new backtests and order intents; unseen-data validation and demo-only routing cannot be disabled. Emergency stop disables paper automation and clears its lease, liquidates internal positions at reference prices, moves the book to cash, and blocks new intents. Resume does not restore liquidated positions or re-enable automation.
 
-Order intents and research approvals are separate workflows. Only admin identities can approve a paper intent; research briefs can be approved by approver/admin, and risk-policy changes remain admin-only. Policy checks cover single-name exposure and simulated cash. Approval fills against the stored reference price, updates the internal position and cash, and records `external_order_sent: false`.
+Order intents and research approvals are separate workflows. Only admin identities can approve a manual paper intent; linked internal automation orders can be filled only by their guarded automation cycle. Research briefs can be approved by approver/admin, and risk-policy changes remain admin-only. Policy checks cover single-name exposure and simulated cash. Approval fills against the stored reference price, updates the internal position and cash, and records `external_order_sent: false`.
 
 There is no broker adapter, FIX session, webhook, live OMS route, or credential path. Adding one requires a new security review, explicit product scope, and code changes; setting an environment variable cannot enable live trading.
+
+### Autonomous paper-only cycles
+
+On long-running deployments, the paper automation worker is available by default (`PAPER_AUTOMATION_WORKER_ENABLED=true`) but every workspace policy starts disabled. Vercel/serverless forces the worker off and supports admin-triggered manual paper cycles only. Only an admin can enable/configure/stop a policy or manually trigger a cycle. The policy and run endpoints never accept broker credentials, account IDs, or a live/demo routing destination. Fixture symbols, reference prices, and strategies are illustrative; no FP Markets or IC Markets session is opened.
+
+Default limits are two executed trades per UTC day, $250 notional per order, and 300 seconds between scheduled cycles. Existing position, cash, daily-loss, and emergency-halt checks apply before every fill. The database lease prevents two cycles for the same workspace; losing that lease blocks remaining fills. Ordinary manually approved orders retain their separate admin-only route, and interrupted automation intents cannot be approved by a person.
+
+Review `GET /api/v1/paper/automation/policy` and `/paper/automation/runs` with an admin credential. Each run contains the trigger, policy version, service actor, every symbol decision, reason, linked orders, and `externalOrderSent: false`. Automation orders have `approvalType: autonomous-paper`; a pending automation intent is a recovery item, not an ordinary approval queue item.
+
+At startup, runs marked `running` without a healthy workspace lease are finalized as `interrupted`. Their linked orders are restored to the run ledger, completed sandbox fills are preserved, unfinished intents are rejected, and audit/notification records are written. A running cycle protected by another replica's unexpired lease is left untouched.
+
+For shutdown:
+
+1. Call `POST /api/v1/paper/automation/stop`; confirm `enabled: false` and `leaseActive: false`.
+2. Inspect recent runs and `paper.automation.order.blocked` audit events for any interrupted orders. Do not manually approve those intents.
+3. Investigate `lastError`, notifications, and run status before enabling again.
+4. Emergency stop also disables automation and clears the lease. `/risk/resume` deliberately leaves automation disabled; an admin must explicitly opt in again.
+
+Before enabling this in a pilot, verify the UTC day/trade counters after restart, policy caps, concurrent-worker lease behavior on PostgreSQL, emergency stop, and audit-chain verification. This is internal accounting, not a broker demo, a best-execution system, or evidence of investment performance.
 
 ## 8. Common frontend states
 
