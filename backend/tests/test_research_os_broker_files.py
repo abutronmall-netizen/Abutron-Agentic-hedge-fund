@@ -53,13 +53,17 @@ def export_dir(tmp_path):
     return tmp_path
 
 
-def test_symbol_map_fp_enabled_ic_slot_disabled():
+def test_symbol_map_fp_and_ic_enabled_with_confirmed_names():
     assert len(V9_UNIVERSE) == 13
     assert canonical_for(FP_MARKETS, "XAUUSD.r") == "XAUUSD"
     assert canonical_for(FP_MARKETS, "US500") == "US500"
-    assert canonical_for(IC_MARKETS, "XAUUSD") is None  # IC slot prepared, not enabled
-    assert all(not i.brokers[IC_MARKETS].enabled for i in V9_UNIVERSE)
-    assert enabled_brokers() == [FP_MARKETS]
+    assert canonical_for(IC_MARKETS, "XAUUSD") == "XAUUSD"
+    assert canonical_for(IC_MARKETS, "USTEC") == "US100"  # confirmed on ICMarketsSC-Demo
+    assert canonical_for(IC_MARKETS, "DE40") == "GER40"
+    assert canonical_for(IC_MARKETS, "US100") is None
+    assert all(i.brokers[IC_MARKETS].enabled and i.brokers[IC_MARKETS].verified for i in V9_UNIVERSE)
+    assert {i.canonical: i.brokers[IC_MARKETS].symbol for i in V9_UNIVERSE} == {c: n[0] for c, n in sm.IC_CANDIDATES.items()}
+    assert enabled_brokers() == [FP_MARKETS, IC_MARKETS]
 
 
 def test_parser_reads_exports_and_drops_identity(export_dir):
@@ -183,7 +187,14 @@ def test_ic_missing_files_are_tolerated_by_cli(export_dir, tmp_path, ic_enabled)
     assert report["pending_brokers"] == [IC_MARKETS]
 
 
-def test_ic_slot_disabled_keeps_ic_pending_even_with_files(export_dir, tmp_path):
+def test_ic_slot_disabled_keeps_ic_pending_even_with_files(export_dir, tmp_path, monkeypatch):
+    monkeypatch.setattr(sm, "V9_UNIVERSE", tuple(
+        sm.Instrument(i.canonical, i.asset_class, {
+            FP_MARKETS: i.brokers[FP_MARKETS],
+            IC_MARKETS: sm.BrokerSymbol(i.brokers[IC_MARKETS].symbol, enabled=False, verified=False),
+        })
+        for i in V9_UNIVERSE
+    ))
     out = tmp_path / "r.json"
     ic = _ic_dir(tmp_path)
     assert cli.main(["--fp-dir", str(export_dir), "--ic-dir", str(ic), "--out", str(out)]) == 0

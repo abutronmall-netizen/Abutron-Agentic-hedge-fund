@@ -2,7 +2,7 @@
 
 Canonical names follow Abutron V9. FP Markets names are verified against the
 FP EA quote/bar exports. The IC Markets slot is prepared for ``ICMarketsSC-Demo``
-but every IC entry stays disabled until a real IC demo export confirms the name.
+and its names were confirmed from the IC feed EA output on 3 Dec 2026.
 """
 from __future__ import annotations
 
@@ -38,8 +38,8 @@ def _inst(canonical: str, asset_class: str, fp: str, ic_candidate: str) -> Instr
         asset_class,
         {
             FP_MARKETS: BrokerSymbol(fp, enabled=True, verified=True),
-            # Candidate only: enable after an ICMarketsSC-Demo export confirms it.
-            IC_MARKETS: BrokerSymbol(ic_candidate, enabled=False, verified=False),
+            # Confirmed 3 Dec 2026 by the IC feed EA (ABUTRON_IC_RESOLVE_V1 + SYMBOLS_V1) on ICMarketsSC-Demo.
+            IC_MARKETS: BrokerSymbol(ic_candidate, enabled=True, verified=True),
         },
     )
 
