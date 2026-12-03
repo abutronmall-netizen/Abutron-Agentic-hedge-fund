@@ -1,5 +1,5 @@
 [Unit]
-Description=Abutron Research OS Phase A - read-only FP market scanner (deterministic, no orders)
+Description=Abutron Research OS - read-only FP+IC market scanner, trade plans, ledger (deterministic, no orders)
 After=network.target
 
 [Service]
@@ -14,7 +14,7 @@ RuntimeDirectory=abutron-research-os
 RuntimeDirectoryPreserve=no
 StateDirectory=abutron-research-os
 ExecStartPre=+/opt/abutron-research-os/bin/stage-feed.sh
-ExecStart=/opt/abutron-research-os/venv/bin/python -m app.research_os.cli --fp-dir /run/abutron-research-os/fp --out /var/lib/abutron-research-os/research-os.json --public-out /var/lib/abutron-research-os/market-trend.json
+ExecStart=/opt/abutron-research-os/venv/bin/python -m app.research_os.cli --fp-dir /run/abutron-research-os/fp --ctx-dir /run/abutron-research-os/ctx --state-dir /var/lib/abutron-research-os --out /var/lib/abutron-research-os/research-os.json --public-out /var/lib/abutron-research-os/market-trend.json
 ExecStartPost=+/opt/abutron-research-os/bin/publish.sh
 Nice=19
 IOSchedulingClass=idle

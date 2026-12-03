@@ -30,4 +30,8 @@ for pat in ABUTRON_IC_QUOTES_V1 ABUTRON_IC_BARS_V1; do
   tr -d '\0' < "$f" | awk 'NR>=3 && NR<=5 {print "-"; next} {print}' > "$out.tmp"
   touch -r "$f" "$out.tmp"; chown researchos:researchos "$out.tmp"; chmod 0640 "$out.tmp"; mv -f "$out.tmp" "$out"
 done
+
+# --- context for plans/comparison (specs, runner decisions, equity). Read-only, never fails the stage.
+install -d -m 0750 -o researchos -g researchos /run/abutron-research-os/ctx
+/usr/bin/python3 /opt/abutron-research-os/bin/stage_ctx.py || true
 exit 0
