@@ -1,0 +1,81 @@
+"""Broker symbol map for the Research OS broker-file scanner.
+
+Canonical names follow Abutron V9. FP Markets names are verified against the
+FP EA quote/bar exports. The IC Markets slot is prepared for ``ICMarketsSC-Demo``
+but every IC entry stays disabled until a real IC demo export confirms the name.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+FP_MARKETS = "fp_markets"
+IC_MARKETS = "ic_markets"
+BROKERS = (FP_MARKETS, IC_MARKETS)
+IC_DEMO_SERVER = "ICMarketsSC-Demo"
+
+
+@dataclass(frozen=True)
+class BrokerSymbol:
+    symbol: str
+    enabled: bool
+    verified: bool
+
+
+@dataclass(frozen=True)
+class Instrument:
+    canonical: str
+    asset_class: str
+    brokers: dict[str, BrokerSymbol]
+
+    def broker_symbol(self, broker: str) -> BrokerSymbol | None:
+        entry = self.brokers.get(broker)
+        return entry if entry and entry.enabled else None
+
+
+def _inst(canonical: str, asset_class: str, fp: str, ic_candidate: str) -> Instrument:
+    return Instrument(
+        canonical,
+        asset_class,
+        {
+            FP_MARKETS: BrokerSymbol(fp, enabled=True, verified=True),
+            # Candidate only: enable after an ICMarketsSC-Demo export confirms it.
+            IC_MARKETS: BrokerSymbol(ic_candidate, enabled=False, verified=False),
+        },
+    )
+
+
+# The 13-instrument V9 universe (order matches the FP quote export).
+V9_UNIVERSE: tuple[Instrument, ...] = (
+    _inst("XAUUSD", "metal", "XAUUSD.r", "XAUUSD"),
+    _inst("BTCUSD", "crypto", "BTCUSD", "BTCUSD"),
+    _inst("EURUSD", "fx", "EURUSD.r", "EURUSD"),
+    _inst("GBPUSD", "fx", "GBPUSD.r", "GBPUSD"),
+    _inst("USDJPY", "fx", "USDJPY.r", "USDJPY"),
+    _inst("AUDUSD", "fx", "AUDUSD.r", "AUDUSD"),
+    _inst("US100", "index", "US100", "USTEC"),
+    _inst("US30", "index", "US30", "US30"),
+    _inst("US500", "index", "US500", "US500"),
+    _inst("GER40", "index", "GER40", "DE40"),
+    _inst("XTIUSD", "energy", "XTIUSD", "XTIUSD"),
+    _inst("USDCHF", "fx", "USDCHF.r", "USDCHF"),
+    _inst("NZDUSD", "fx", "NZDUSD.r", "NZDUSD"),
+)
+
+_BY_CANONICAL = {i.canonical: i for i in V9_UNIVERSE}
+
+
+def canonical_for(broker: str, broker_symbol: str) -> str | None:
+    """Return the canonical V9 name for an enabled broker symbol, else ``None``."""
+    for inst in V9_UNIVERSE:
+        entry = inst.broker_symbol(broker)
+        if entry and entry.symbol == broker_symbol:
+            return inst.canonical
+    return None
+
+
+def instrument(canonical: str) -> Instrument:
+    return _BY_CANONICAL[canonical]
+
+
+def enabled_brokers() -> list[str]:
+    return [b for b in BROKERS if any(i.broker_symbol(b) for i in V9_UNIVERSE)]
