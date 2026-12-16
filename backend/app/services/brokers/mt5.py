@@ -3,6 +3,8 @@ from __future__ import annotations
 import importlib
 from typing import Any
 
+from abutron_risk_core.instruments import UnknownInstrumentError, normalize_symbol
+
 from .base import (
     BrokerAccountSnapshot,
     BrokerAdapter,
@@ -12,6 +14,7 @@ from .base import (
     BrokerValidation,
     assert_live_routing_locked,
     redact_secrets,
+    require_stop_loss,
 )
 
 
@@ -71,10 +74,17 @@ class MT5Adapter(BrokerAdapter):
     def check_connection(self) -> BrokerAccountSnapshot:
         mt5, account = self._initialize()
         try:
+            equity = getattr(account, "equity", None)
+            margin_free = getattr(account, "margin_free", None)
+            metadata = {"tradeMode": int(account.trade_mode), "platform": "mt5"}
+            if equity is not None:
+                metadata["equity"] = float(equity)
+            if margin_free is not None:
+                metadata["marginFree"] = float(margin_free)
             return BrokerAccountSnapshot(
                 account_id=str(account.login), environment=self.config.environment,
                 broker_name=self.config.broker, server=str(account.server), currency=str(account.currency),
-                balance=float(account.balance), metadata={"tradeMode": int(account.trade_mode), "platform": "mt5"},
+                balance=float(account.balance), metadata=metadata,
             )
         finally:
             mt5.shutdown()
@@ -102,12 +112,14 @@ class MT5Adapter(BrokerAdapter):
         reference = ask if request.side == "buy" else bid
         if reference <= 0:
             raise BrokerError("price_unavailable", "MT5 returned a non-positive executable reference price")
+        stop_loss = require_stop_loss(request.side, reference, request.stop_loss)
         order_request = {
             "action": mt5.TRADE_ACTION_DEAL,
             "symbol": symbol,
             "volume": float(request.volume_lots),
             "type": order_type,
             "price": reference,
+            "sl": stop_loss,
             "deviation": 10,
             "magic": 260_420_001,
             "comment": request.client_order_id,
@@ -116,15 +128,149 @@ class MT5Adapter(BrokerAdapter):
         }
         notional = request.volume_lots * float(info.trade_contract_size) * reference
         account = mt5.account_info()
+        metadata: dict = {
+            "volumeMin": minimum,
+            "volumeMax": maximum,
+            "volumeStep": step,
+            "contractSize": float(info.trade_contract_size),
+            "notionalBasis": "lots × contract size × executable reference price; estimate only",
+        }
+        raw_offset = self.credentials.get("SERVER_UTC_OFFSET_SECONDS", "").strip()
+        if not raw_offset:
+            if self.config.environment == "live":
+                raise BrokerError(
+                    "invalid_config",
+                    "SERVER_UTC_OFFSET_SECONDS is required for live MT5 accounts (integer 0..50400 seconds)",
+                )
+            server_utc_offset = 0
+        else:
+            try:
+                server_utc_offset = int(raw_offset)
+            except ValueError as error:
+                raise BrokerError("invalid_config", "SERVER_UTC_OFFSET_SECONDS must be an integer number of seconds") from error
+            if server_utc_offset < 0 or server_utc_offset > 14 * 3600:
+                raise BrokerError(
+                    "invalid_config",
+                    "SERVER_UTC_OFFSET_SECONDS must be between 0 and 50400 seconds (negative offsets cannot be used because they shift stale quotes forward)",
+                )
+        metadata["serverUtcOffsetSeconds"] = server_utc_offset
+        metadata["serverUtcOffsetConfigured"] = bool(raw_offset)
+        tick_time = getattr(tick, "time", None)
+        if isinstance(tick_time, (int, float)) and tick_time > 0:
+            from datetime import datetime, timezone
+            metadata["quoteAt"] = datetime.fromtimestamp(float(tick_time) - server_utc_offset, tz=timezone.utc).isoformat()
+            metadata["quoteTimestampBasis"] = "utc-adjusted" if server_utc_offset else "mt5-tick-time-assume-utc"
+        copy_rates = getattr(mt5, "copy_rates_from_pos", None)
+        timeframe_d1 = getattr(mt5, "TIMEFRAME_D1", None)
+        if callable(copy_rates) and timeframe_d1 is not None:
+            from datetime import datetime, timezone
+            rates = copy_rates(symbol, timeframe_d1, 0, 61)
+            if rates is not None and len(rates) >= 20:
+                ratios: list[float] = []
+                for idx in range(1, len(rates)):
+                    prev_close = float(rates[idx - 1]["close"])
+                    high = float(rates[idx]["high"])
+                    low = float(rates[idx]["low"])
+                    if prev_close > 0:
+                        tr = max(high - low, abs(high - prev_close), abs(low - prev_close))
+                        ratios.append(tr / prev_close)
+                if len(ratios) >= 15:
+                    ratios.sort()
+                    p90_idx = min(len(ratios) - 1, int(0.9 * (len(ratios) - 1)))
+                    bar_time = rates[-1]["time"]
+                    metadata["p90DailyVol"] = float(ratios[p90_idx])
+                    metadata["volBarTime"] = datetime.fromtimestamp(float(bar_time) - server_utc_offset, tz=timezone.utc).isoformat()
+                    if metadata.get("quoteAt") or metadata.get("volBarTime"):
+                        metadata["volAt"] = metadata.get("quoteAt") or metadata["volBarTime"]
+
+        def _parse_exposure(item: Any, *, is_pending: bool) -> dict:
+            raw_sym = str(getattr(item, "symbol", "")).upper()
+            try:
+                canon_sym = normalize_symbol(raw_sym)
+            except UnknownInstrumentError:
+                canon_sym = raw_sym
+            vol = float(getattr(item, "volume_current", None) or getattr(item, "volume", 0) or 0)
+            if is_pending and vol <= 0:
+                vol = float(getattr(item, "volume_initial", 0) or 0)
+            entry = float(getattr(item, "price_open", 0) or 0)
+            sl = float(getattr(item, "sl", 0) or 0)
+            side_code = int(getattr(item, "type", 0))
+            side = "buy" if side_code % 2 == 0 else "sell"
+            item_info = mt5.symbol_info(raw_sym)
+            contract_sz = float(getattr(item_info, "trade_contract_size", 0) or 0) if item_info else 0.0
+            notional_quote = vol * contract_sz * entry if contract_sz > 0 and entry > 0 else None
+            stop_risk_usd = None
+            if sl > 0 and entry > 0 and contract_sz > 0 and canon_sym.endswith("USD"):
+                stop_risk_usd = abs(entry - sl) * contract_sz * vol
+            elif sl > 0 and entry > 0 and contract_sz > 0 and canon_sym.startswith("USD") and len(canon_sym) == 6:
+                stop_risk_usd = (abs(entry - sl) / entry) * contract_sz * vol
+            notional_usd = (
+                notional_quote
+                if canon_sym.endswith("USD")
+                else (vol * contract_sz if canon_sym.startswith("USD") and len(canon_sym) == 6 and contract_sz > 0 else None)
+            )
+            return {
+                "symbol": raw_sym,
+                "side": side,
+                "volume_lots": vol,
+                "notional_usd": notional_usd,
+                "stop_risk_usd": stop_risk_usd,
+                "p90_daily_vol": None,
+                "magic": int(getattr(item, "magic", 0) or 0),
+                "kind": "pending" if is_pending else "position",
+            }
+
+        positions_get = getattr(mt5, "positions_get", None)
+        if callable(positions_get):
+            raw_positions = positions_get()
+            if raw_positions is None:
+                metadata["openPositionsUnknown"] = True
+            else:
+                metadata["openPositions"] = [_parse_exposure(pos, is_pending=False) for pos in raw_positions]
+        else:
+            metadata["openPositionsUnknown"] = True
+        orders_get = getattr(mt5, "orders_get", None)
+        if callable(orders_get):
+            raw_pending = orders_get()
+            if raw_pending is None:
+                metadata["pendingOrdersUnknown"] = True
+            else:
+                metadata["pendingOrders"] = [_parse_exposure(ord_item, is_pending=True) for ord_item in raw_pending]
+        else:
+            metadata["pendingOrdersUnknown"] = True
+        history_deals_get = getattr(mt5, "history_deals_get", None)
+        if callable(history_deals_get) and account is not None and getattr(account, "balance", None) is not None:
+            from datetime import datetime, timedelta, timezone
+            now_utc = datetime.now(timezone.utc)
+            day_start_utc = now_utc.replace(hour=0, minute=0, second=0, microsecond=0)
+            offset_td = timedelta(seconds=server_utc_offset)
+            raw_deals = history_deals_get(day_start_utc + offset_td, now_utc + offset_td + timedelta(seconds=60))
+            if raw_deals is not None:
+                trade_pnl = 0.0
+                cash_flows = 0.0
+                for deal in raw_deals:
+                    deal_type = int(getattr(deal, "type", -1))
+                    d_profit = float(getattr(deal, "profit", 0) or 0)
+                    d_swap = float(getattr(deal, "swap", 0) or 0)
+                    d_comm = float(getattr(deal, "commission", 0) or 0)
+                    d_fee = float(getattr(deal, "fee", 0) or 0)
+                    if deal_type == 2:  # DEAL_TYPE_BALANCE (deposit / withdrawal)
+                        cash_flows += d_profit
+                    elif deal_type in (0, 1):  # DEAL_TYPE_BUY / DEAL_TYPE_SELL
+                        trade_pnl += d_profit + d_swap + d_comm + d_fee
+                implied_start = float(account.balance) - trade_pnl - cash_flows
+                if implied_start > 0:
+                    metadata["historyDayStartBalance"] = implied_start
+                    metadata["historyNetCashFlowsToday"] = cash_flows
         validation = BrokerValidation(
             symbol=symbol, bid=bid, ask=ask, reference_price=reference,
             estimated_notional=notional, notional_currency=str(getattr(account, "currency", "")),
-            metadata={"volumeMin": minimum, "volumeMax": maximum, "volumeStep": step, "contractSize": float(info.trade_contract_size), "notionalBasis": "lots × contract size × executable reference price; estimate only"},
+            metadata=metadata,
         )
         return order_request, validation
 
     def validate_order(self, request: BrokerOrderRequest) -> BrokerValidation:
-        assert_live_routing_locked(self.config.environment)
+        assert_live_routing_locked(self.config.environment, allow_live_override=self.config.live_execution_authorized)
         mt5, _account = self._initialize()
         try:
             order_request, validation = self._prepare(mt5, request)
@@ -180,7 +326,7 @@ class MT5Adapter(BrokerAdapter):
         )
 
     def submit_market_order(self, request: BrokerOrderRequest) -> BrokerExecutionResult:
-        assert_live_routing_locked(self.config.environment)
+        assert_live_routing_locked(self.config.environment, allow_live_override=self.config.live_execution_authorized)
         mt5, _account = self._initialize()
         send_started = False
         try:

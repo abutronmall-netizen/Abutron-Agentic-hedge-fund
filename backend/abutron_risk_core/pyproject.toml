@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "abutron-risk-core"
+version = "0.1.0"
+description = "Standalone deterministic fail-closed FX/CFD risk governor and Ed25519 policy manifest verifier for Abutron."
+requires-python = ">=3.11"
+dependencies = [
+    "pydantic>=2.10,<3",
+    "cryptography>=42",
+]
+
+[tool.setuptools]
+packages = ["abutron_risk_core"]
+
+[tool.setuptools.package-dir]
+abutron_risk_core = "."

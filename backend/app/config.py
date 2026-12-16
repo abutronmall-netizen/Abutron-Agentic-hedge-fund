@@ -68,8 +68,23 @@ class Settings:
     paper_automation_poll_seconds: float = float(os.getenv("PAPER_AUTOMATION_POLL_SECONDS", "1"))
     paper_automation_lease_seconds: int = int(os.getenv("PAPER_AUTOMATION_LEASE_SECONDS", "120"))
     broker_demo_execution_enabled: bool = _bool("BROKER_DEMO_EXECUTION_ENABLED", False)
+    broker_live_execution_enabled: bool = _bool("BROKER_LIVE_EXECUTION_ENABLED", False)
+    broker_live_confirm_phrase: str = os.getenv("BROKER_LIVE_CONFIRM_PHRASE", "")
+    broker_live_allow_file: str = os.getenv("BROKER_LIVE_ALLOW_FILE", "")
+    broker_live_kill_file: str = os.getenv("BROKER_LIVE_KILL_FILE", "")
     broker_connection_ttl_seconds: int = int(os.getenv("BROKER_CONNECTION_TTL_SECONDS", "900"))
     broker_order_recovery_seconds: int = int(os.getenv("BROKER_ORDER_RECOVERY_SECONDS", "120"))
+    fx_risk_signing_private_key_pem: str = os.getenv("FX_RISK_SIGNING_PRIVATE_KEY_PEM", "")
+    fx_risk_manifest_ttl_hours: int = int(os.getenv("FX_RISK_MANIFEST_TTL_HOURS", "24"))
+    fx_live_manifest_signing_enabled: bool = _bool("FX_LIVE_MANIFEST_SIGNING_ENABLED", False)
+    # Applies to DEMO orders only. Live orders ALWAYS run in enforcing (fail-closed) mode.
+    fx_risk_enforcement_mode: str = os.getenv("FX_RISK_ENFORCEMENT_MODE", "shadow").strip().lower()
+    # Optional JSON telemetry snapshot supplying news blackout, p90 daily vol, equity watermarks,
+    # open positions, and non-USD FX rates (missing/stale fields fail closed on live orders).
+    fx_risk_telemetry_file: str = os.getenv("FX_RISK_TELEMETRY_FILE", "")
+    # Optional read-only operator-seeded baseline JSON ({account_id: {day_start_equity_usd, high_water_mark_usd, currency}})
+    # catching losses that happened before the control plane first connected.
+    fx_risk_baseline_file: str = os.getenv("FX_RISK_BASELINE_FILE", "")
     notification_webhook_url: str = os.getenv("NOTIFICATION_WEBHOOK_URL", "")
     notification_webhook_secret: str = os.getenv("NOTIFICATION_WEBHOOK_SECRET", "")
     rate_limit_read_per_minute: int = int(os.getenv("RATE_LIMIT_READ_PER_MINUTE", "240"))

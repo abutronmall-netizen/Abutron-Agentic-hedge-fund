@@ -20,6 +20,8 @@ from .schemas import (
     BrokerOrderValidate,
     BrokerRoutingUpdate,
     CommentCreate,
+    FxManifestIssueRequest,
+    FxOrderEvaluateRequest,
     PaperAutomationPolicyUpdate,
     PaperOrderCreate,
     PaperOrderDecision,
@@ -44,6 +46,7 @@ from .services.broker import (
     reconcile_broker_order,
     serialize_broker_account,
     serialize_broker_order,
+    server_live_routing_configured,
     set_broker_routing,
     submit_broker_order,
     update_broker_account,
@@ -52,6 +55,14 @@ from .services.broker import (
 from .services.brokers.base import BrokerError
 from .services.collaboration import add_comment, compare_runs, create_task, list_comments, list_comparisons, list_tasks, save_comparison, update_task
 from .services.exports import export_audit, investment_committee_pdf
+from .services.fx_risk import (
+    FxRiskServiceError,
+    get_public_key_info,
+    serialize_manifest_record,
+)
+from .services.fx_risk import evaluate_intent as evaluate_fx_order_intent
+from .services.fx_risk import issue_manifest as issue_fx_manifest
+from .services.fx_risk import list_manifests as list_fx_manifests
 from .services.notifications import serialize_notification
 from .services.paper_automation import (
     get_automation_policy,
@@ -100,12 +111,13 @@ def _broker_errors():
 @router.get("/health")
 def health(db: Session = Depends(get_db)) -> dict[str, Any]:
     db.execute(text("SELECT 1"))
-    return {"status": "ok", "version": __version__, "database": "ready", "dataProvider": settings.data_provider, "agentProvider": settings.agent_provider, "schedulerEnabled": settings.scheduler_enabled, "durableWorker": settings.worker_enabled and not settings.job_inline_execution, "paperAutomationWorker": settings.paper_automation_worker_enabled, "brokerIntegration": True, "brokerDemoExecutionEnabled": settings.broker_demo_execution_enabled, "liveTrading": False, "liveRoutingLocked": True, "paperExecution": "sandbox-only"}
+    live_configured = server_live_routing_configured()
+    return {"status": "ok", "version": __version__, "database": "ready", "dataProvider": settings.data_provider, "agentProvider": settings.agent_provider, "schedulerEnabled": settings.scheduler_enabled, "durableWorker": settings.worker_enabled and not settings.job_inline_execution, "paperAutomationWorker": settings.paper_automation_worker_enabled, "brokerIntegration": True, "brokerDemoExecutionEnabled": settings.broker_demo_execution_enabled, "liveTrading": live_configured, "liveRoutingLocked": not live_configured, "paperExecution": "sandbox-only"}
 
 
 @router.get("/auth/session")
 def session(user: CurrentUser) -> dict:
-    return {"actor": user.actor, "role": "researcher" if user.role == "analyst" else user.role, "workspace": user.workspace, "authMode": settings.auth_mode, "liveTrading": False}
+    return {"actor": user.actor, "role": "researcher" if user.role == "analyst" else user.role, "workspace": user.workspace, "authMode": settings.auth_mode, "liveTrading": server_live_routing_configured()}
 
 
 @router.get("/research/runs", response_model=list[ResearchRunOut])
@@ -402,7 +414,7 @@ def submit_order_intent(order_id: str, payload: BrokerOrderSubmit, user: Current
     check_rate_limit(db, user, "write")
     with _broker_errors():
         order = get_broker_order(db, order_id, user.workspace)
-        return serialize_broker_order(submit_broker_order(db, order, user.actor))
+        return serialize_broker_order(submit_broker_order(db, order, user.actor, confirmation=payload.confirmation))
 
 
 @router.post("/brokers/orders/{order_id}/reconcile")
@@ -441,6 +453,46 @@ def risk_resume(user: CurrentUser, db: Session = Depends(get_db)) -> dict:
     return serialize_policy(resume_demo(db, user.id, user.workspace))
 
 
+@router.get("/risk/fx/public-key")
+def fx_risk_public_key(user: CurrentUser) -> dict:
+    _read(user)
+    try:
+        return get_public_key_info()
+    except FxRiskServiceError as error:
+        raise HTTPException(error.status_code, error.message) from error
+
+
+@router.get("/risk/fx/manifests")
+def fx_risk_manifests(
+    user: CurrentUser,
+    tier: str | None = Query(default=None, pattern=r"^(demo|live_standard|live_cent)$"),
+    limit: int = Query(default=50, ge=1, le=200),
+    db: Session = Depends(get_db),
+) -> list[dict]:
+    _read(user)
+    return [serialize_manifest_record(record) for record in list_fx_manifests(db, user.workspace, tier=tier, limit=limit)]
+
+
+@router.post("/risk/fx/manifests", status_code=status.HTTP_201_CREATED)
+def create_fx_risk_manifest(payload: FxManifestIssueRequest, user: CurrentUser, db: Session = Depends(get_db)) -> dict:
+    authorize(user, "admin")
+    check_rate_limit(db, user, "write")
+    try:
+        record, ephemeral = issue_fx_manifest(db, user.workspace, user.actor, payload)
+    except FxRiskServiceError as error:
+        raise HTTPException(error.status_code, error.message) from error
+    return serialize_manifest_record(record, ephemeral=ephemeral)
+
+
+@router.post("/risk/fx/evaluate")
+def evaluate_fx_risk(payload: FxOrderEvaluateRequest, user: CurrentUser, db: Session = Depends(get_db)) -> dict:
+    _write(db, user)
+    try:
+        return evaluate_fx_order_intent(db, user.workspace, user.actor, payload)
+    except FxRiskServiceError as error:
+        raise HTTPException(error.status_code, error.message) from error
+
+
 @router.get("/audit/events")
 def audit_events(user: CurrentUser, limit: int = Query(default=100, ge=1, le=500), db: Session = Depends(get_db)) -> list[dict]:
     _read(user)
@@ -470,4 +522,5 @@ def public_config(user: CurrentUser, db: Session = Depends(get_db)) -> dict:
         account.environment == "demo" and serialize_broker_account(account)["connected"]
         for account in list_broker_accounts(db, user.workspace)
     )
-    return {"dataProvider": settings.data_provider, "agentProvider": settings.agent_provider, "model": settings.model_name, "authMode": settings.auth_mode, "scheduler": {"enabled": settings.scheduler_enabled, "timeUtc": settings.scheduler_time_utc, "tickers": settings.scheduler_tickers}, "capabilities": {"liveTrading": False, "paperTrading": True, "externalOrderRoute": settings.broker_demo_execution_enabled, "brokerIntegration": True, "brokerDemoExecutionEnabled": settings.broker_demo_execution_enabled, "liveRoutingLocked": True, "realTimeMarketData": False, "durableJobs": True, "autonomousPaperTrading": True, "paperAutomationWorker": settings.paper_automation_worker_enabled, "brokerDemoConnected": broker_demo_connected, "externalAuditConfigured": bool(settings.audit_export_s3_bucket), "notificationsConfigured": bool(settings.notification_webhook_url and settings.notification_webhook_secret)}}
+    live_configured = server_live_routing_configured()
+    return {"dataProvider": settings.data_provider, "agentProvider": settings.agent_provider, "model": settings.model_name, "authMode": settings.auth_mode, "scheduler": {"enabled": settings.scheduler_enabled, "timeUtc": settings.scheduler_time_utc, "tickers": settings.scheduler_tickers}, "capabilities": {"liveTrading": live_configured, "paperTrading": True, "externalOrderRoute": settings.broker_demo_execution_enabled or live_configured, "brokerIntegration": True, "brokerDemoExecutionEnabled": settings.broker_demo_execution_enabled, "liveRoutingLocked": not live_configured, "realTimeMarketData": False, "durableJobs": True, "autonomousPaperTrading": True, "paperAutomationWorker": settings.paper_automation_worker_enabled, "brokerDemoConnected": broker_demo_connected, "externalAuditConfigured": bool(settings.audit_export_s3_bucket), "notificationsConfigured": bool(settings.notification_webhook_url and settings.notification_webhook_secret)}}

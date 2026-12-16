@@ -1,10 +1,21 @@
 from __future__ import annotations
 
+import math
 from datetime import datetime, timezone
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from pydantic.alias_generators import to_camel
+
+from abutron_risk_core.models import (
+    AccountLimits,
+    AccountRiskState,
+    BucketLimit,
+    InstrumentLegOverride,
+    OrderIntent,
+    Tier,
+    VolatilityScalingConfig,
+)
 
 
 class ResearchRunCreate(BaseModel):
@@ -159,7 +170,7 @@ class BrokerAccountInput(BaseModel):
     model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True, extra="forbid")
 
     alias: str = Field(min_length=2, max_length=120)
-    broker: Literal["fp_markets", "ic_markets"]
+    broker: Literal["fp_markets", "ic_markets", "justmarkets"]
     platform: Literal["mt5", "ctrader"]
     environment: Literal["demo", "live"] = "demo"
     server: str = Field(default="", max_length=160)
@@ -202,6 +213,15 @@ class BrokerOrderValidate(BaseModel):
     symbol: str = Field(min_length=1, max_length=32)
     side: Literal["buy", "sell"]
     volume_lots: float = Field(gt=0, le=100)
+    # Every broker order must carry a finite positive protective stop loss.
+    stop_loss: float = Field(gt=0)
+
+    @field_validator("stop_loss")
+    @classmethod
+    def finite_stop_loss(cls, value: float) -> float:
+        if not math.isfinite(value):
+            raise ValueError("stop_loss must be finite")
+        return value
 
     @field_validator("symbol")
     @classmethod
@@ -213,7 +233,7 @@ class BrokerOrderValidate(BaseModel):
 
 
 class BrokerOrderSubmit(BaseModel):
-    confirmation: Literal["SEND DEMO ORDER"]
+    confirmation: Literal["SEND DEMO ORDER", "SEND LIVE ORDER"]
 
 
 class BrokerRoutingUpdate(BaseModel):
@@ -230,6 +250,31 @@ class RiskPolicyUpdate(BaseModel):
     require_oos: Literal[True] = True
     cost_stress: bool = True
     demo_only: Literal[True] = True
+
+
+class FxManifestIssueRequest(BaseModel):
+    model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True, extra="forbid")
+
+    tier: Tier = "demo"
+    # Live manifest signing requires FX_LIVE_MANIFEST_SIGNING_ENABLED=true,
+    # tier in ("live_standard", "live_cent"), and explicit pinned connection_ids.
+    environment: Literal["demo", "live"] = "demo"
+    broker_allowlist: list[str] = Field(default_factory=lambda: ["fp_markets", "ic_markets"], min_length=1, max_length=20)
+    connection_ids: list[str] = Field(default_factory=list, max_length=50)
+    ttl_hours: int | None = Field(default=None, ge=1, le=168)
+    account_limits: AccountLimits | None = None
+    exposure_buckets: dict[str, BucketLimit] | None = None
+    volatility_scaling: VolatilityScalingConfig | None = None
+    instrument_overrides: dict[str, list[InstrumentLegOverride]] = Field(default_factory=dict)
+
+
+class FxOrderEvaluateRequest(BaseModel):
+    model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True, extra="forbid")
+
+    tier: Tier = "demo"
+    manifest_id: str | None = Field(default=None, max_length=40)
+    intent: OrderIntent
+    state: AccountRiskState
 
 
 class ApiMessage(BaseModel):
