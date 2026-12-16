@@ -370,122 +370,179 @@ def test_adapter_and_schema_require_protective_stop_loss(monkeypatch):
     assert new_order.relativeStopLoss == 500
 
 
-def test_control_plane_restores_live_lock_requires_sl_and_runs_risk_checker_shadow_and_enforce(client, monkeypatch):
-    class DemoFakeAdapter:
+def test_control_plane_5_gate_live_unlock_with_sl_and_risk_checker(client, tmp_path: Path, monkeypatch):
+    class LiveFakeAdapter:
         def __init__(self):
             self.submit_calls = 0
 
         def check_connection(self):
             return BrokerAccountSnapshot(
                 account_id="9839",
-                environment="demo",
-                broker_name="IC Markets",
-                server="ICMarkets-Demo",
+                environment="live",
+                broker_name="justmarkets",
+                server="JustMarkets-Live",
                 currency="USD",
-                balance=1_000.0,
-                metadata={"mock": True},
+                balance=9_500.0,
+                metadata={"equity": 10_000.0, "marginFree": 9_800.0, "mock": True},
             )
 
         def validate_order(self, request):
             return BrokerValidation(
                 symbol=request.symbol,
-                bid=2649.8,
-                ask=2650.0,
-                reference_price=2650.0,
-                estimated_notional=request.volume_lots * 265_000.0,
+                bid=1.0799,
+                ask=1.0801,
+                reference_price=1.0801,
+                estimated_notional=request.volume_lots * 108_010.0,
                 notional_currency="USD",
-                metadata={"lotSize": 100},
+                metadata={"lotSize": 100_000},
             )
 
         def submit_market_order(self, request):
             self.submit_calls += 1
             return BrokerExecutionResult(
                 status="filled",
-                broker_order_id="demo-gold-1",
-                broker_deal_id="deal-gold-1",
-                execution_price=2650.0,
+                broker_order_id="live-jm-1",
+                broker_deal_id="deal-jm-1",
+                execution_price=1.0801,
                 executed_volume_lots=request.volume_lots,
                 metadata={"mock": True},
             )
 
         def reconcile_order(self, request):
-            return BrokerExecutionResult(status="filled", broker_order_id="demo-gold-1")
+            return BrokerExecutionResult(status="filled", broker_order_id="live-jm-1")
 
     fx_risk_service.reset_ephemeral_keypair_for_tests()
-    fake = DemoFakeAdapter()
+    fake = LiveFakeAdapter()
+    allow_file = tmp_path / "live-trading.allow"
+    kill_file = tmp_path / "LIVE_KILL"
 
-    # 1. Control-plane live lock is restored (code-level, no env override!)
+    # 1. Fail-closed by default: live is locked until ALL 5 gates pass
     assert client.get("/api/v1/health").json()["liveTrading"] is False
     assert client.get("/api/v1/health").json()["liveRoutingLocked"] is True
-    assert client.post("/api/v1/risk/fx/manifests", json={"tier": "demo", "environment": "live"}).status_code == 422
-
-    # Issue a demo manifest so the checker evaluates against a signed manifest
-    assert client.post("/api/v1/risk/fx/manifests", json={"tier": "demo"}).status_code == 201
-
-    shadow_settings = replace(settings, broker_demo_execution_enabled=True, fx_risk_enforcement_mode="shadow")
-    monkeypatch.setattr(broker_service, "settings", shadow_settings)
-    monkeypatch.setattr(fx_risk_service, "settings", shadow_settings)
-    monkeypatch.setattr(broker_service, "_adapter", lambda _account: fake)
-    monkeypatch.setattr(broker_service, "missing_credential_keys", lambda _account: [])
+    assert client.post("/api/v1/risk/fx/manifests", json={"tier": "live_standard", "environment": "live"}).status_code == 423
 
     created = client.post(
         "/api/v1/brokers/accounts",
         json={
-            "alias": "IC Demo 9839",
-            "broker": "ic_markets",
+            "alias": "JM Live 9839",
+            "broker": "justmarkets",
             "platform": "mt5",
-            "environment": "demo",
-            "server": "ICMarkets-Demo",
-            "credentialSecretRef": "TEST_IC_DEMO",
+            "environment": "live",
+            "server": "JustMarkets-Live",
+            "credentialSecretRef": "TEST_JM_LIVE",
             "maxOrderVolumeLots": 0.05,
-            "maxOrderNotional": 5_000,
+            "maxOrderNotional": 10_000,
             "maxDailyOrders": 5,
         },
     )
     assert created.status_code == 201
     account_id = created.json()["id"]
+    monkeypatch.setattr(broker_service, "_adapter", lambda _account, live_authorized=False: fake)
+    monkeypatch.setattr(broker_service, "missing_credential_keys", lambda _account: [])
+
+    # Connection check succeeds in read-only mode before unlock
     assert client.post(f"/api/v1/brokers/accounts/{account_id}/check").status_code == 200
+    # Routing stays locked (423) while live flags are off
+    assert client.post(f"/api/v1/brokers/accounts/{account_id}/routing", json={"enabled": True}).status_code == 423
+
+    # 2. Enable server-level live gates (shadow risk mode first)
+    live_settings = replace(
+        settings,
+        broker_live_execution_enabled=True,
+        broker_live_confirm_phrase="ENABLE_LIVE_TRADING",
+        broker_live_allow_file=str(allow_file),
+        broker_live_kill_file=str(kill_file),
+        fx_live_manifest_signing_enabled=True,
+        fx_risk_enforcement_mode="shadow",
+    )
+    monkeypatch.setattr(broker_service, "settings", live_settings)
+    monkeypatch.setattr(fx_risk_service, "settings", live_settings)
+    assert client.get("/api/v1/health").json()["liveTrading"] is True
+    assert client.get("/api/v1/health").json()["liveRoutingLocked"] is False
+
+    # Still blocked without allow file (423)
+    assert client.post(f"/api/v1/brokers/accounts/{account_id}/routing", json={"enabled": True}).status_code == 423
+    allow_file.write_text("9839\n", encoding="utf-8")
+
+    # Still blocked without pinned live manifest (423)
+    assert client.post(f"/api/v1/brokers/accounts/{account_id}/routing", json={"enabled": True}).status_code == 423
+
+    # Broker allowlist mismatch must NOT authorize justmarkets
+    wrong_broker = client.post(
+        "/api/v1/risk/fx/manifests",
+        json={"tier": "live_standard", "environment": "live", "brokerAllowlist": ["ic_markets"], "connectionIds": ["9839"]},
+    )
+    assert wrong_broker.status_code == 201
+    assert client.post(f"/api/v1/brokers/accounts/{account_id}/routing", json={"enabled": True}).status_code == 423
+
+    # Issue matching pinned live manifest for justmarkets + account 9839
+    live_manifest = client.post(
+        "/api/v1/risk/fx/manifests",
+        json={"tier": "live_standard", "environment": "live", "brokerAllowlist": ["justmarkets"], "connectionIds": ["9839"]},
+    )
+    assert live_manifest.status_code == 201
+    live_manifest_id = live_manifest.json()["id"]
+
+    # Kill switch file blocks routing even with valid manifest + allow file
+    kill_file.write_text("halt", encoding="utf-8")
+    assert client.post(f"/api/v1/brokers/accounts/{account_id}/routing", json={"enabled": True}).status_code == 423
+    kill_file.unlink()
+
+    # All 5 gates pass -> live routing enabled!
     assert client.post(f"/api/v1/brokers/accounts/{account_id}/routing", json={"enabled": True}).status_code == 200
 
-    # 2. Missing stopLoss rejected with 422!
+    # 3. Missing stopLoss is STILL rejected (422) even in live mode
     no_sl = client.post(
         f"/api/v1/brokers/accounts/{account_id}/orders/validate",
-        json={"clientOrderId": "no-sl-0001", "symbol": "XAUUSD", "side": "buy", "volumeLots": 0.01},
+        json={"clientOrderId": "live-no-sl-01", "symbol": "EURUSD", "side": "buy", "volumeLots": 0.01},
     )
     assert no_sl.status_code == 422
 
-    # 3. Live confirmation string rejected on control plane (422)
-    # First validate a real SL order in shadow mode -> logs WOULD_DENY without blocking!
+    # 4. Validate real SL live order -> evaluate_order_intent runs against the live manifest + real equity ($10k, not balance $9.5k)!
     validated = client.post(
         f"/api/v1/brokers/accounts/{account_id}/orders/validate",
-        json={"clientOrderId": "shadow-gold-01", "symbol": "XAUUSD", "side": "buy", "volumeLots": 0.01, "stopLoss": 2630.0},
+        json={"clientOrderId": "live-ok-01", "symbol": "EURUSD", "side": "buy", "volumeLots": 0.01, "stopLoss": 1.0770},
     )
     assert validated.status_code == 201, validated.text
     order = validated.json()
     assert order["status"] == "validated"
-    assert order["riskSnapshot"]["stopLoss"] == pytest.approx(2630.0)
-    assert order["riskSnapshot"]["fxRiskVerdict"]["enforcementMode"] == "shadow"
-    assert order["riskSnapshot"]["fxRiskVerdict"]["wouldBlock"] is True
-    assert order["riskSnapshot"]["fxRiskVerdict"]["decision"] == "WOULD_DENY"
+    assert order["riskSnapshot"]["stopLoss"] == pytest.approx(1.0770)
+    assert order["riskSnapshot"]["liveManifestId"] == live_manifest_id
+    verdict = order["riskSnapshot"]["fxRiskVerdict"]
+    assert verdict["environment"] == "live"
+    assert verdict["manifestId"] == live_manifest_id
+    assert verdict["equityUsedUsd"] == pytest.approx(10_000.0)
+    assert verdict["enforcementMode"] == "shadow"
 
-    assert client.post(f"/api/v1/brokers/orders/{order['id']}/submit", json={"confirmation": "SEND LIVE ORDER"}).status_code == 422
-    submitted = client.post(f"/api/v1/brokers/orders/{order['id']}/submit", json={"confirmation": "SEND DEMO ORDER"})
+    # Demo confirmation phrase rejected for live order (422)
+    assert client.post(f"/api/v1/brokers/orders/{order['id']}/submit", json={"confirmation": "SEND DEMO ORDER"}).status_code == 422
+
+    # Live confirmation phrase submits cleanly under 5-gate authorization
+    submitted = client.post(f"/api/v1/brokers/orders/{order['id']}/submit", json={"confirmation": "SEND LIVE ORDER"})
     assert submitted.status_code == 200
     assert submitted.json()["status"] == "filled"
-    assert submitted.json()["liveOrderSent"] is False
+    assert submitted.json()["liveOrderSent"] is True
     assert fake.submit_calls == 1
 
-    # 4. In enforce mode, the same order is actually blocked by evaluate_order_intent!
-    enforce_settings = replace(settings, broker_demo_execution_enabled=True, fx_risk_enforcement_mode="enforce")
+    # 5. In enforce mode, missing news/vol telemetry blocks the order transparently
+    enforce_settings = replace(live_settings, fx_risk_enforcement_mode="enforce")
     monkeypatch.setattr(broker_service, "settings", enforce_settings)
     monkeypatch.setattr(fx_risk_service, "settings", enforce_settings)
     blocked = client.post(
         f"/api/v1/brokers/accounts/{account_id}/orders/validate",
-        json={"clientOrderId": "enforce-gold-01", "symbol": "XAUUSD", "side": "buy", "volumeLots": 0.01, "stopLoss": 2630.0},
+        json={"clientOrderId": "live-enf-01", "symbol": "EURUSD", "side": "buy", "volumeLots": 0.01, "stopLoss": 1.0770},
     )
     assert blocked.status_code == 201
     assert blocked.json()["status"] == "blocked"
     assert "FX risk policy denied order" in blocked.json()["error"]
+
+    # 6. Raising kill switch immediately locks live order validation again
+    kill_file.write_text("halt", encoding="utf-8")
+    halted = client.post(
+        f"/api/v1/brokers/accounts/{account_id}/orders/validate",
+        json={"clientOrderId": "live-halt-01", "symbol": "EURUSD", "side": "buy", "volumeLots": 0.01, "stopLoss": 1.0770},
+    )
+    assert halted.status_code == 423
 
     with SessionLocal() as db:
         risk_events = db.query(AuditEvent).filter(AuditEvent.event_type == "broker.order_risk_evaluated").all()

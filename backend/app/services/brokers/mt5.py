@@ -72,10 +72,17 @@ class MT5Adapter(BrokerAdapter):
     def check_connection(self) -> BrokerAccountSnapshot:
         mt5, account = self._initialize()
         try:
+            equity = getattr(account, "equity", None)
+            margin_free = getattr(account, "margin_free", None)
+            metadata = {"tradeMode": int(account.trade_mode), "platform": "mt5"}
+            if equity is not None:
+                metadata["equity"] = float(equity)
+            if margin_free is not None:
+                metadata["marginFree"] = float(margin_free)
             return BrokerAccountSnapshot(
                 account_id=str(account.login), environment=self.config.environment,
                 broker_name=self.config.broker, server=str(account.server), currency=str(account.currency),
-                balance=float(account.balance), metadata={"tradeMode": int(account.trade_mode), "platform": "mt5"},
+                balance=float(account.balance), metadata=metadata,
             )
         finally:
             mt5.shutdown()
@@ -127,7 +134,7 @@ class MT5Adapter(BrokerAdapter):
         return order_request, validation
 
     def validate_order(self, request: BrokerOrderRequest) -> BrokerValidation:
-        assert_live_routing_locked(self.config.environment)
+        assert_live_routing_locked(self.config.environment, allow_live_override=self.config.live_execution_authorized)
         mt5, _account = self._initialize()
         try:
             order_request, validation = self._prepare(mt5, request)
@@ -183,7 +190,7 @@ class MT5Adapter(BrokerAdapter):
         )
 
     def submit_market_order(self, request: BrokerOrderRequest) -> BrokerExecutionResult:
-        assert_live_routing_locked(self.config.environment)
+        assert_live_routing_locked(self.config.environment, allow_live_override=self.config.live_execution_authorized)
         mt5, _account = self._initialize()
         send_started = False
         try:

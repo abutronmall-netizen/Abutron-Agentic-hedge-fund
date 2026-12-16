@@ -233,7 +233,7 @@ class BrokerOrderValidate(BaseModel):
 
 
 class BrokerOrderSubmit(BaseModel):
-    confirmation: Literal["SEND DEMO ORDER"]
+    confirmation: Literal["SEND DEMO ORDER", "SEND LIVE ORDER"]
 
 
 class BrokerRoutingUpdate(BaseModel):
@@ -256,8 +256,9 @@ class FxManifestIssueRequest(BaseModel):
     model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True, extra="forbid")
 
     tier: Tier = "demo"
-    # Live manifest signing is intentionally locked off in this control plane.
-    environment: Literal["demo"] = "demo"
+    # Live manifest signing requires FX_LIVE_MANIFEST_SIGNING_ENABLED=true,
+    # tier in ("live_standard", "live_cent"), and explicit pinned connection_ids.
+    environment: Literal["demo", "live"] = "demo"
     broker_allowlist: list[str] = Field(default_factory=lambda: ["fp_markets", "ic_markets"], min_length=1, max_length=20)
     connection_ids: list[str] = Field(default_factory=list, max_length=50)
     ttl_hours: int | None = Field(default=None, ge=1, le=168)

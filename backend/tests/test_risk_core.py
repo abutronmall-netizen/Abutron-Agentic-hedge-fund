@@ -383,9 +383,9 @@ def test_api_manifest_issuance_evaluation_rollback_emergency_stop_and_audit(clie
     assert m1["liveRoutingLocked"] is True
     assert m1["ephemeralSigningKey"] is True
 
-    # Live manifest issuance is refused by schema validation (422)
+    # Live manifest issuance is locked by default (423 until FX_LIVE_MANIFEST_SIGNING_ENABLED=true)
     live_try = client.post("/api/v1/risk/fx/manifests", json={"tier": "live_standard", "environment": "live"})
-    assert live_try.status_code == 422
+    assert live_try.status_code == 423
 
     # Issue v2 -> seq increments
     created2 = client.post("/api/v1/risk/fx/manifests", json={"tier": "demo"})
