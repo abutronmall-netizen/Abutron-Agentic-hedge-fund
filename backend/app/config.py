@@ -82,6 +82,9 @@ class Settings:
     # Optional JSON telemetry snapshot supplying news blackout, p90 daily vol, equity watermarks,
     # open positions, and non-USD FX rates (missing/stale fields fail closed on live orders).
     fx_risk_telemetry_file: str = os.getenv("FX_RISK_TELEMETRY_FILE", "")
+    # Optional read-only operator-seeded baseline JSON ({account_id: {day_start_equity_usd, high_water_mark_usd, currency}})
+    # catching losses that happened before the control plane first connected.
+    fx_risk_baseline_file: str = os.getenv("FX_RISK_BASELINE_FILE", "")
     notification_webhook_url: str = os.getenv("NOTIFICATION_WEBHOOK_URL", "")
     notification_webhook_secret: str = os.getenv("NOTIFICATION_WEBHOOK_SECRET", "")
     rate_limit_read_per_minute: int = int(os.getenv("RATE_LIMIT_READ_PER_MINUTE", "240"))

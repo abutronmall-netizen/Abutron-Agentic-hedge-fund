@@ -466,6 +466,36 @@ def test_mt5_computes_d1_p90_vol_and_reads_open_positions():
     assert unk_val.metadata["openPositionsUnknown"] is True
     assert "openPositions" not in unk_val.metadata
 
+    # Blank SERVER_UTC_OFFSET_SECONDS must be rejected on live MT5 accounts
+    class LiveOffsetMT5(TelemetryMT5):
+        ACCOUNT_TRADE_MODE_REAL = 2
+
+        def account_info(self):
+            return SimpleNamespace(login=123, trade_mode=2, server="Live", currency="USD", balance=10_000.0, equity=10_000.0, margin_free=9_800.0)
+
+    live_cfg = BrokerConnectionConfig(
+        id="b-live", workspace="w1", alias="MT5 Live", broker="justmarkets",
+        platform="mt5", environment="live", server="Live", credential_secret_ref="TEST_LIVE_OFF",
+        live_execution_authorized=True,
+    )
+    with pytest.raises(BrokerError, match="required for live MT5"):
+        MT5Adapter(live_cfg, {"LOGIN": "123", "PASSWORD": "pw", "SERVER": "Live"}, module=LiveOffsetMT5()).validate_order(
+            BrokerOrderRequest(client_order_id="live-no-off", symbol="EURUSD", side="buy", volume_lots=0.01, stop_loss=1.0770)
+        )
+
+    # history_deals_get() recovers implied day-start balance after an early -$2,000 loss
+    class DealHistMT5(TelemetryMT5):
+        def account_info(self):
+            return SimpleNamespace(login=123, trade_mode=0, server="Demo", currency="USD", balance=8_000.0, equity=8_000.0, margin_free=7_800.0)
+
+        def history_deals_get(self, _start, _end):
+            return [SimpleNamespace(type=0, profit=-2_000.0, swap=0.0, commission=0.0, fee=0.0)]
+
+    hist_val = MT5Adapter(cfg, {"LOGIN": "123", "PASSWORD": "pw", "SERVER": "Demo", "SERVER_UTC_OFFSET_SECONDS": "7200"}, module=DealHistMT5()).validate_order(
+        BrokerOrderRequest(client_order_id="tel-hist", symbol="EURUSD", side="buy", volume_lots=0.01, stop_loss=1.0770)
+    )
+    assert hist_val.metadata["historyDayStartBalance"] == pytest.approx(10_000.0)
+
 
 def test_control_plane_live_always_enforces_kill_switch_required_and_telemetry_approves(client, tmp_path: Path, monkeypatch):
     class LiveFakeAdapter:
@@ -799,7 +829,7 @@ def test_control_plane_live_always_enforces_kill_switch_required_and_telemetry_a
     fake.positions_unknown = False
     fake.open_positions = []
 
-    # Defense-in-depth: negative serverUtcOffsetSeconds is rejected in fx_risk as well
+    # Defense-in-depth: missing UTC offset basis or negative serverUtcOffsetSeconds is rejected in fx_risk as well
     fake.utc_offset = -10800
     neg_off = client.post(
         f"/api/v1/brokers/accounts/{account_id}/orders/validate",
@@ -809,6 +839,20 @@ def test_control_plane_live_always_enforces_kill_switch_required_and_telemetry_a
     assert neg_off.json()["status"] == "blocked"
     assert neg_off.json()["riskSnapshot"]["fxRiskVerdict"]["subCode"] == "ERR_STALE_MARKET_OR_ACCOUNT_FEED"
     fake.utc_offset = 0
+
+    # Operator-seeded FX_RISK_BASELINE_FILE catches losses prior to first connection
+    baseline_file = tmp_path / "baseline.json"
+    baseline_file.write_text(json.dumps({"9839": {"day_start_equity_usd": 12_000.0, "high_water_mark_usd": 12_500.0}}), encoding="utf-8")
+    base_settings = replace(live_settings, fx_risk_baseline_file=str(baseline_file))
+    monkeypatch.setattr(fx_risk_service, "settings", base_settings)
+    early_loss = client.post(
+        f"/api/v1/brokers/accounts/{account_id}/orders/validate",
+        json={"clientOrderId": "live-early-baseline", "symbol": "EURUSD", "side": "buy", "volumeLots": 0.01, "stopLoss": 1.0770},
+    )
+    assert early_loss.status_code == 201
+    assert early_loss.json()["status"] == "blocked"
+    assert early_loss.json()["riskSnapshot"]["fxRiskVerdict"]["subCode"] == "ERR_DAILY_LOSS_LIMIT_BREACHED"
+    monkeypatch.setattr(fx_risk_service, "settings", live_settings)
 
     # 12. Raising kill switch flips /health, /auth/session, /system/config, and halts live validation immediately!
     kill_file.write_text("halt", encoding="utf-8")

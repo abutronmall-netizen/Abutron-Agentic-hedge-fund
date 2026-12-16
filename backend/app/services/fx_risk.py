@@ -162,6 +162,27 @@ def _load_telemetry() -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
+def _load_seeded_baseline(candidate_ids: set[str]) -> tuple[float | None, float | None]:
+    """Load optional read-only operator-seeded watermarks ({account_id: {day_start_equity_usd, high_water_mark_usd}})."""
+    raw_path = (settings.fx_risk_baseline_file or "").strip()
+    if not raw_path:
+        return None, None
+    path = Path(raw_path)
+    if not path.is_file():
+        return None, None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None, None
+    if not isinstance(data, dict):
+        return None, None
+    for cid in sorted(candidate_ids):
+        entry = data.get(cid)
+        if isinstance(entry, dict):
+            return _positive_finite(entry.get("day_start_equity_usd")), _positive_finite(entry.get("high_water_mark_usd"))
+    return None, None
+
+
 def _canon_symbol(symbol: str) -> str:
     try:
         return normalize_symbol(symbol)
@@ -731,11 +752,23 @@ def evaluate_broker_order_risk(
             )
         day_start_eq = equity_usd
         hwm_eq = equity_usd
-    # Ratchet against immutable broker-observed watermarks so a tampered data file cannot erase losses.
+    # Ratchet against immutable broker-observed watermarks, operator-seeded baseline, and MT5 deal history
+    # so neither a tampered data file nor an early loss before first connection can erase losses.
+    seeded_day_start, seeded_hwm = _load_seeded_baseline(candidate_ids or {account_id})
+    hist_start_raw = _positive_finite(vmeta.get("historyDayStartBalance"))
+    hist_day_start_usd = hist_start_raw * usd_per_ccy if hist_start_raw is not None else None
     if observed_day_start is not None:
         day_start_eq = max(day_start_eq, observed_day_start)
+    if seeded_day_start is not None:
+        day_start_eq = max(day_start_eq, seeded_day_start)
+    if hist_day_start_usd is not None:
+        day_start_eq = max(day_start_eq, hist_day_start_usd)
     if observed_hwm is not None:
         hwm_eq = max(hwm_eq, observed_hwm)
+    if seeded_hwm is not None:
+        hwm_eq = max(hwm_eq, seeded_hwm)
+    if hist_day_start_usd is not None:
+        hwm_eq = max(hwm_eq, hist_day_start_usd)
 
     # On live orders, broker-verified positions AND pending orders are mandatory.
     # Telemetry file alone can NEVER vouch for "no open positions" (covers cTrader and MT5 read failures).
@@ -842,7 +875,14 @@ def evaluate_broker_order_risk(
         p90_daily_vol = _positive_finite(sym_tel.get("p90_daily_vol"))
         vol_at = _parse_iso_utc(sym_tel.get("vol_at"))
 
-    # Reject negative/invalid broker UTC offsets as defense-in-depth so stale quotes cannot be shifted forward.
+    # Reject missing/negative/invalid broker UTC offsets as defense-in-depth so stale quotes cannot look fresh.
+    if is_live and vmeta.get("quoteTimestampBasis") == "mt5-tick-time-assume-utc":
+        return _deny_result(
+            db, actor=actor, workspace=workspace, order_id=order_id, stage=stage,
+            environment=environment, mode=mode, sub_code="ERR_MISSING_REQUIRED_INPUT",
+            reason="SERVER_UTC_OFFSET_SECONDS must be explicitly configured for live MT5 accounts",
+            manifest_id=latest.id, now=now,
+        )
     raw_utc_offset = vmeta.get("serverUtcOffsetSeconds")
     if raw_utc_offset is not None:
         offset_val = _finite(raw_utc_offset)

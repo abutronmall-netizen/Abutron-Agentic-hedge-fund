@@ -121,6 +121,8 @@ def missing_credential_keys(account: BrokerAccount) -> list[str]:
     keys = list(CREDENTIAL_KEYS[account.platform])
     if account.platform == "mt5" and not account.server:
         keys.append("SERVER")
+    if account.platform == "mt5" and account.environment == "live":
+        keys.append("SERVER_UTC_OFFSET_SECONDS")
     return [key for key in keys if not os.getenv(f"{account.credential_secret_ref}_{key}")]
 
 

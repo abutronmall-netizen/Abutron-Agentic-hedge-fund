@@ -135,9 +135,15 @@ class MT5Adapter(BrokerAdapter):
             "contractSize": float(info.trade_contract_size),
             "notionalBasis": "lots × contract size × executable reference price; estimate only",
         }
-        server_utc_offset = 0
-        raw_offset = self.credentials.get("SERVER_UTC_OFFSET_SECONDS", "")
-        if raw_offset:
+        raw_offset = self.credentials.get("SERVER_UTC_OFFSET_SECONDS", "").strip()
+        if not raw_offset:
+            if self.config.environment == "live":
+                raise BrokerError(
+                    "invalid_config",
+                    "SERVER_UTC_OFFSET_SECONDS is required for live MT5 accounts (integer 0..50400 seconds)",
+                )
+            server_utc_offset = 0
+        else:
             try:
                 server_utc_offset = int(raw_offset)
             except ValueError as error:
@@ -148,6 +154,7 @@ class MT5Adapter(BrokerAdapter):
                     "SERVER_UTC_OFFSET_SECONDS must be between 0 and 50400 seconds (negative offsets cannot be used because they shift stale quotes forward)",
                 )
         metadata["serverUtcOffsetSeconds"] = server_utc_offset
+        metadata["serverUtcOffsetConfigured"] = bool(raw_offset)
         tick_time = getattr(tick, "time", None)
         if isinstance(tick_time, (int, float)) and tick_time > 0:
             from datetime import datetime, timezone
@@ -231,6 +238,30 @@ class MT5Adapter(BrokerAdapter):
                 metadata["pendingOrders"] = [_parse_exposure(ord_item, is_pending=True) for ord_item in raw_pending]
         else:
             metadata["pendingOrdersUnknown"] = True
+        history_deals_get = getattr(mt5, "history_deals_get", None)
+        if callable(history_deals_get) and account is not None and getattr(account, "balance", None) is not None:
+            from datetime import datetime, timedelta, timezone
+            now_utc = datetime.now(timezone.utc)
+            day_start_utc = now_utc.replace(hour=0, minute=0, second=0, microsecond=0)
+            offset_td = timedelta(seconds=server_utc_offset)
+            raw_deals = history_deals_get(day_start_utc + offset_td, now_utc + offset_td + timedelta(seconds=60))
+            if raw_deals is not None:
+                trade_pnl = 0.0
+                cash_flows = 0.0
+                for deal in raw_deals:
+                    deal_type = int(getattr(deal, "type", -1))
+                    d_profit = float(getattr(deal, "profit", 0) or 0)
+                    d_swap = float(getattr(deal, "swap", 0) or 0)
+                    d_comm = float(getattr(deal, "commission", 0) or 0)
+                    d_fee = float(getattr(deal, "fee", 0) or 0)
+                    if deal_type == 2:  # DEAL_TYPE_BALANCE (deposit / withdrawal)
+                        cash_flows += d_profit
+                    elif deal_type in (0, 1):  # DEAL_TYPE_BUY / DEAL_TYPE_SELL
+                        trade_pnl += d_profit + d_swap + d_comm + d_fee
+                implied_start = float(account.balance) - trade_pnl - cash_flows
+                if implied_start > 0:
+                    metadata["historyDayStartBalance"] = implied_start
+                    metadata["historyNetCashFlowsToday"] = cash_flows
         validation = BrokerValidation(
             symbol=symbol, bid=bid, ask=ask, reference_price=reference,
             estimated_notional=notional, notional_currency=str(getattr(account, "currency", "")),
