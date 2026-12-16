@@ -5,6 +5,7 @@ import time
 from concurrent.futures import Future
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from dataclasses import replace
+from datetime import datetime, timezone
 from typing import Any
 
 from .base import (
@@ -167,7 +168,18 @@ class OfficialCTraderTransport:
         return BrokerValidation(
             symbol=str(light.symbolName), bid=None, ask=None, reference_price=reference_price,
             estimated_notional=units * reference_price if reference_price else None,
-            notional_currency="quote", metadata={"symbolId": int(light.symbolId), "brokerUnits": units, "lotSize": int(details.lotSize), "minVolume": int(details.minVolume), "maxVolume": int(details.maxVolume), "stepVolume": int(details.stepVolume), "priceType": "indicative-latest-m1-close", "priceTimestamp": timestamp},
+            notional_currency="quote",
+            metadata={
+                "symbolId": int(light.symbolId),
+                "brokerUnits": units,
+                "lotSize": int(details.lotSize),
+                "minVolume": int(details.minVolume),
+                "maxVolume": int(details.maxVolume),
+                "stepVolume": int(details.stepVolume),
+                "priceType": "indicative-latest-m1-close",
+                "priceTimestamp": timestamp,
+                "quoteAt": datetime.fromtimestamp(float(timestamp), tz=timezone.utc).isoformat() if timestamp else None,
+            },
         )
 
     def validate_order(self, request: BrokerOrderRequest) -> BrokerValidation:

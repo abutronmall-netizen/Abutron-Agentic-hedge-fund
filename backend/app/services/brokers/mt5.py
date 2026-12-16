@@ -157,7 +157,8 @@ class MT5Adapter(BrokerAdapter):
                     bar_time = rates[-1]["time"]
                     metadata["p90DailyVol"] = float(ratios[p90_idx])
                     metadata["volBarTime"] = datetime.fromtimestamp(float(bar_time), tz=timezone.utc).isoformat()
-                    metadata["volAt"] = metadata.get("quoteAt") or datetime.now(timezone.utc).isoformat()
+                    if metadata.get("quoteAt") or metadata.get("volBarTime"):
+                        metadata["volAt"] = metadata.get("quoteAt") or metadata["volBarTime"]
         positions_get = getattr(mt5, "positions_get", None)
         if callable(positions_get):
             raw_positions = positions_get()

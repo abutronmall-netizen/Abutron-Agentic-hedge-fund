@@ -362,6 +362,10 @@ def test_adapter_and_schema_require_protective_stop_loss(monkeypatch):
     with pytest.raises(BrokerError, match="15 minutes old"):
         ct_adapter.submit_market_order(BrokerOrderRequest(client_order_id="ct-sl-stale", symbol="EURUSD", side="buy", volume_lots=0.01, stop_loss=1.0950))
     bar_minutes[0] = int(datetime.now(timezone.utc).timestamp() // 60)
+    ct_val = ct_adapter.validate_order(
+        BrokerOrderRequest(client_order_id="ct-val-0001", symbol="EURUSD", side="buy", volume_lots=0.01, stop_loss=1.0950)
+    )
+    assert ct_val.metadata["quoteAt"] == datetime.fromtimestamp(bar_minutes[0] * 60, tz=timezone.utc).isoformat()
     res = ct_adapter.submit_market_order(
         BrokerOrderRequest(client_order_id="ct-sl-0001", symbol="EURUSD", side="buy", volume_lots=0.01, stop_loss=1.0950)
     )
@@ -370,7 +374,7 @@ def test_adapter_and_schema_require_protective_stop_loss(monkeypatch):
     assert new_order.relativeStopLoss == 500
 
 
-def _write_telemetry(path: Path, *, news_blackout: bool = False, news_age_s: int = 5, p90_vol: float = 0.008, vol_age_s: int = 5, account_id: str = "9839", include_account: bool = True, open_positions: list | None = None, day_start: float = 10_000.0, hwm: float = 10_000.0) -> None:
+def _write_telemetry(path: Path, *, news_blackout: bool = False, news_age_s: int = 5, p90_vol: float = 0.008, vol_age_s: int = 5, account_id: str = "9839", include_account: bool = True, open_positions: list | None = None, day_start: float = 10_000.0, hwm: float = 10_000.0, net_cash_flows: float = 0.0, equity_usd: float | None = None) -> None:
     now = datetime.now(timezone.utc)
     payload: dict = {
         "news_blackout_active": news_blackout,
@@ -388,8 +392,10 @@ def _write_telemetry(path: Path, *, news_blackout: bool = False, news_age_s: int
         acct: dict = {
             "day_start_equity_usd": day_start,
             "high_water_mark_usd": hwm,
-            "net_cash_flows_today_usd": 0.0,
+            "net_cash_flows_today_usd": net_cash_flows,
         }
+        if equity_usd is not None:
+            acct["equity_usd"] = equity_usd
         if open_positions is not None:
             acct["open_positions"] = open_positions
         payload["accounts"][account_id] = acct
@@ -442,6 +448,9 @@ def test_control_plane_live_always_enforces_kill_switch_required_and_telemetry_a
     class LiveFakeAdapter:
         def __init__(self):
             self.submit_calls = 0
+            self.equity = 10_000.0
+            self.balance = 9_500.0
+            self.send_quote_at = True
 
         def check_connection(self):
             return BrokerAccountSnapshot(
@@ -450,11 +459,14 @@ def test_control_plane_live_always_enforces_kill_switch_required_and_telemetry_a
                 broker_name="justmarkets",
                 server="JustMarkets-Live",
                 currency="USD",
-                balance=9_500.0,
-                metadata={"equity": 10_000.0, "marginFree": 9_800.0, "mock": True},
+                balance=self.balance,
+                metadata={"equity": self.equity, "marginFree": self.equity - 200.0, "mock": True},
             )
 
         def validate_order(self, request):
+            meta = {"lotSize": 100_000, "volumeMin": 0.01, "contractSize": 100_000.0}
+            if self.send_quote_at:
+                meta["quoteAt"] = datetime.now(timezone.utc).isoformat()
             return BrokerValidation(
                 symbol=request.symbol,
                 bid=1.0799,
@@ -462,7 +474,7 @@ def test_control_plane_live_always_enforces_kill_switch_required_and_telemetry_a
                 reference_price=1.0801,
                 estimated_notional=request.volume_lots * 108_010.0,
                 notional_currency="USD",
-                metadata={"lotSize": 100_000, "volumeMin": 0.01, "contractSize": 100_000.0},
+                metadata=meta,
             )
 
         def submit_market_order(self, request):
@@ -613,7 +625,18 @@ def test_control_plane_live_always_enforces_kill_switch_required_and_telemetry_a
     assert big_bad.json()["riskSnapshot"]["fxRiskVerdict"]["subCode"] == "ERR_TRADE_RISK_CAP_EXCEEDED"
     assert fake.submit_calls == 0
 
-    # 9. Valid capped live order WITH fresh telemetry -> APPROVED (ALLOW, enforce) & FILLED!
+    # 9. Missing quoteAt MUST fail closed (never treated as fresh!)
+    fake.send_quote_at = False
+    no_quote_at = client.post(
+        f"/api/v1/brokers/accounts/{account_id}/orders/validate",
+        json={"clientOrderId": "live-no-quoteat", "symbol": "EURUSD", "side": "buy", "volumeLots": 0.01, "stopLoss": 1.0770},
+    )
+    assert no_quote_at.status_code == 201
+    assert no_quote_at.json()["status"] == "blocked"
+    assert no_quote_at.json()["riskSnapshot"]["fxRiskVerdict"]["subCode"] == "ERR_MISSING_REQUIRED_INPUT"
+    fake.send_quote_at = True
+
+    # 10. Valid capped live order WITH fresh telemetry & quoteAt -> APPROVED (ALLOW, enforce) & FILLED!
     no_sl = client.post(
         f"/api/v1/brokers/accounts/{account_id}/orders/validate",
         json={"clientOrderId": "live-no-sl-01", "symbol": "EURUSD", "side": "buy", "volumeLots": 0.01},
@@ -642,15 +665,72 @@ def test_control_plane_live_always_enforces_kill_switch_required_and_telemetry_a
     assert submitted.json()["liveOrderSent"] is True
     assert fake.submit_calls == 1
 
-    # 10. Raising kill switch immediately halts live order validation (423)
+    # 11. Tampered data file after a -20% drop ($10k -> $8k) CANNOT hide the daily loss!
+    fake.equity = 8_000.0
+    fake.balance = 8_000.0
+    assert client.post(f"/api/v1/brokers/accounts/{account_id}/check").status_code == 200
+    _write_telemetry(telemetry_file, news_blackout=False, open_positions=[], day_start=8_000.0, hwm=8_000.0)
+    spoof_wm = client.post(
+        f"/api/v1/brokers/accounts/{account_id}/orders/validate",
+        json={"clientOrderId": "live-spoof-wm", "symbol": "EURUSD", "side": "buy", "volumeLots": 0.01, "stopLoss": 1.0770},
+    )
+    assert spoof_wm.status_code == 201
+    assert spoof_wm.json()["status"] == "blocked"
+    assert spoof_wm.json()["riskSnapshot"]["fxRiskVerdict"]["observedDayStartEquityUsd"] == pytest.approx(10_000.0)
+    assert spoof_wm.json()["riskSnapshot"]["fxRiskVerdict"]["subCode"] == "ERR_DAILY_LOSS_LIMIT_BREACHED"
+
+    # Unverified negative cash flow (fake withdrawal) also cannot hide the -20% loss
+    _write_telemetry(telemetry_file, news_blackout=False, open_positions=[], day_start=10_000.0, hwm=10_000.0, net_cash_flows=-2_000.0)
+    spoof_cf = client.post(
+        f"/api/v1/brokers/accounts/{account_id}/orders/validate",
+        json={"clientOrderId": "live-spoof-cf", "symbol": "EURUSD", "side": "buy", "volumeLots": 0.01, "stopLoss": 1.0770},
+    )
+    assert spoof_cf.status_code == 201
+    assert spoof_cf.json()["status"] == "blocked"
+    assert spoof_cf.json()["riskSnapshot"]["fxRiskVerdict"]["subCode"] == "ERR_DAILY_LOSS_LIMIT_BREACHED"
+
+    # Mismatched telemetry equity_usd is rejected immediately
+    _write_telemetry(telemetry_file, news_blackout=False, open_positions=[], day_start=10_000.0, hwm=10_000.0, equity_usd=10_000.0)
+    spoof_eq = client.post(
+        f"/api/v1/brokers/accounts/{account_id}/orders/validate",
+        json={"clientOrderId": "live-spoof-eq", "symbol": "EURUSD", "side": "buy", "volumeLots": 0.01, "stopLoss": 1.0770},
+    )
+    assert spoof_eq.status_code == 201
+    assert spoof_eq.json()["status"] == "blocked"
+    assert spoof_eq.json()["riskSnapshot"]["fxRiskVerdict"]["subCode"] == "ERR_ACCOUNT_MISMATCH"
+    fake.equity = 10_000.0
+    fake.balance = 9_500.0
+
+    # 12. Raising kill switch flips /health, /auth/session, /system/config, and halts live validation immediately!
     kill_file.write_text("halt", encoding="utf-8")
+    health_halted = client.get("/api/v1/health").json()
+    assert health_halted["liveTrading"] is False
+    assert health_halted["liveRoutingLocked"] is True
+    assert client.get("/api/v1/auth/session").json()["liveTrading"] is False
+    assert client.get("/api/v1/system/config").json()["capabilities"]["liveTrading"] is False
+    assert client.get("/api/v1/brokers/capabilities").json()["liveRoutingLocked"] is True
     halted = client.post(
         f"/api/v1/brokers/accounts/{account_id}/orders/validate",
         json={"clientOrderId": "live-halt-01", "symbol": "EURUSD", "side": "buy", "volumeLots": 0.01, "stopLoss": 1.0770},
     )
     assert halted.status_code == 423
+    kill_file.unlink()
+
+    # 13. Newer live policy strictly revokes older live policies (even across tiers!)
+    dropped = client.post(
+        "/api/v1/risk/fx/manifests",
+        json={"tier": "live_cent", "environment": "live", "brokerAllowlist": ["justmarkets"], "connectionIds": ["2222"]},
+    )
+    assert dropped.status_code == 201
+    assert dropped.json()["policySeq"] > live_manifest.json()["policySeq"]
+    revoked = client.post(
+        f"/api/v1/brokers/accounts/{account_id}/orders/validate",
+        json={"clientOrderId": "live-revoked-01", "symbol": "EURUSD", "side": "buy", "volumeLots": 0.01, "stopLoss": 1.0770},
+    )
+    assert revoked.status_code == 423
+    assert "revoked" in revoked.json()["detail"].lower()
 
     with SessionLocal() as db:
         risk_events = db.query(AuditEvent).filter(AuditEvent.event_type == "broker.order_risk_evaluated").all()
-        assert len(risk_events) >= 7
+        assert len(risk_events) >= 11
         assert verify_audit_chain(db) is True

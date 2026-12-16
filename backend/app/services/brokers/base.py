@@ -3,6 +3,7 @@ from __future__ import annotations
 import math
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Literal
 
 LIVE_ROUTING_LOCKED = True
@@ -72,6 +73,15 @@ class BrokerError(RuntimeError):
         self.code = code
         self.message = message
         self.outcome_unknown = outcome_unknown
+
+
+def live_kill_switch_clear(kill_file: str) -> bool:
+    """Return True only when a kill-switch path is explicitly configured, its directory exists, and the file is absent."""
+    raw = (kill_file or "").strip()
+    if not raw:
+        return False
+    kp = Path(raw)
+    return kp.parent.is_dir() and not kp.exists()
 
 
 def assert_live_routing_locked(environment: str, *, allow_live_override: bool = False) -> None:

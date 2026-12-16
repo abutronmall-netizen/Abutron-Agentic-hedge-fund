@@ -24,6 +24,7 @@ from .brokers.base import (
     BrokerError,
     BrokerOrderRequest,
     assert_live_routing_locked,
+    live_kill_switch_clear,
     require_stop_loss,
 )
 from .notifications import notify
@@ -58,7 +59,7 @@ def server_live_routing_configured() -> bool:
         settings.broker_live_execution_enabled
         and settings.broker_live_confirm_phrase == LIVE_CONFIRM_PHRASE
         and settings.broker_live_allow_file.strip()
-        and settings.broker_live_kill_file.strip()
+        and live_kill_switch_clear(settings.broker_live_kill_file)
     )
 
 
@@ -279,7 +280,23 @@ def check_broker_connection(db: Session, account: BrokerAccount, actor: str) -> 
     account.last_snapshot = asdict(snapshot)
     account.last_error = None
     account.last_checked_at = datetime.now(timezone.utc)
-    append_audit(db, "broker.connection_succeeded", actor, account.id, {"environment": account.environment, "platform": account.platform, "account_id": snapshot.account_id, "server": snapshot.server, "read_only": account.status == "connected_live_read_only"}, workspace=account.workspace)
+    append_audit(
+        db,
+        "broker.connection_succeeded",
+        actor,
+        account.id,
+        {
+            "environment": account.environment,
+            "platform": account.platform,
+            "account_id": snapshot.account_id,
+            "server": snapshot.server,
+            "currency": snapshot.currency,
+            "balance": snapshot.balance,
+            "equity": (snapshot.metadata or {}).get("equity"),
+            "read_only": account.status == "connected_live_read_only",
+        },
+        workspace=account.workspace,
+    )
     db.commit()
     return account
 

@@ -34,9 +34,9 @@ from abutron_risk_core import (
 
 from ..audit import append_audit
 from ..config import settings
-from ..models import RiskPolicyManifestRecord
+from ..models import AuditEvent, RiskPolicyManifestRecord
 from ..schemas import FxManifestIssueRequest, FxOrderEvaluateRequest
-from .brokers.base import LIVE_CONFIRM_PHRASE
+from .brokers.base import LIVE_CONFIRM_PHRASE, live_kill_switch_clear
 from .risk import get_risk_policy
 
 _KEY_LOCK = threading.Lock()
@@ -64,7 +64,7 @@ def _control_plane_live_routing_locked() -> bool:
         settings.broker_live_execution_enabled
         and settings.broker_live_confirm_phrase == LIVE_CONFIRM_PHRASE
         and bool(settings.broker_live_allow_file.strip())
-        and bool(settings.broker_live_kill_file.strip())
+        and live_kill_switch_clear(settings.broker_live_kill_file)
     )
 
 
@@ -264,6 +264,7 @@ def _find_matching_live_manifest(
     *,
     broker: str | None = None,
 ) -> tuple[RiskPolicyManifestRecord | None, str]:
+    """Evaluate ONLY the single newest live manifest in the workspace (older manifests are revoked)."""
     ids = {item.strip() for item in candidate_ids if item and item.strip()}
     if not ids:
         return None, "No broker account identifier available to match a signed live manifest"
@@ -271,31 +272,34 @@ def _find_matching_live_manifest(
         _, public_pem, key_id, _ = _signing_keypair()
     except FxRiskServiceError as error:
         return None, error.message
-    records = (
+    latest = (
         db.query(RiskPolicyManifestRecord)
         .filter(
             RiskPolicyManifestRecord.workspace == workspace,
             RiskPolicyManifestRecord.environment == "live",
             RiskPolicyManifestRecord.tier.in_(("live_standard", "live_cent")),
         )
-        .order_by(RiskPolicyManifestRecord.policy_seq.desc(), RiskPolicyManifestRecord.created_at.desc())
-        .limit(20)
-        .all()
+        .order_by(
+            RiskPolicyManifestRecord.policy_seq.desc(),
+            RiskPolicyManifestRecord.created_at.desc(),
+            RiskPolicyManifestRecord.id.desc(),
+        )
+        .first()
     )
+    if latest is None:
+        return None, "No active signed live risk policy manifest exists for workspace"
+    signed = _record_to_signed(latest)
     now = datetime.now(timezone.utc)
+    ok, _code, msg = verify_manifest(signed, {key_id: public_pem}, now=now, min_policy_seq=latest.policy_seq)
+    if not ok:
+        return None, f"Latest live manifest {latest.id} failed verification: {msg}"
+    pinned = set(signed.manifest.scope.connection_ids)
+    if not (pinned & ids):
+        return None, f"Latest live manifest {latest.id} (seq={latest.policy_seq}) does not pin this account; older policies are revoked"
     broker_norm = broker.strip().lower() if broker else None
-    for record in records:
-        signed = _record_to_signed(record)
-        pinned = set(signed.manifest.scope.connection_ids)
-        if not (pinned & ids):
-            continue
-        if broker_norm and broker_norm not in {b.strip().lower() for b in signed.manifest.scope.broker_allowlist}:
-            continue
-        ok, _code, msg = verify_manifest(signed, {key_id: public_pem}, now=now)
-        if ok:
-            return record, record.id
-        return None, f"Latest pinned live manifest {record.id} failed verification: {msg}"
-    return None, "No active signed live risk policy manifest pins this account"
+    if broker_norm and broker_norm not in {b.strip().lower() for b in signed.manifest.scope.broker_allowlist}:
+        return None, f"Latest live manifest {latest.id} (seq={latest.policy_seq}) does not allow broker {broker_norm!r}"
+    return latest, latest.id
 
 
 def verify_active_live_manifest(
@@ -340,11 +344,15 @@ def issue_manifest(
         )
 
     private_pem, _, key_id, ephemeral = _signing_keypair()
-    current_max_seq = (
-        db.query(func.max(RiskPolicyManifestRecord.policy_seq))
-        .filter(RiskPolicyManifestRecord.workspace == workspace, RiskPolicyManifestRecord.tier == payload.tier)
-        .scalar()
+    seq_query = db.query(func.max(RiskPolicyManifestRecord.policy_seq)).filter(
+        RiskPolicyManifestRecord.workspace == workspace,
     )
+    if payload.environment == "live":
+        # Workspace-wide monotonic live sequence so any newer live policy strictly supersedes older ones across tiers.
+        seq_query = seq_query.filter(RiskPolicyManifestRecord.environment == "live")
+    else:
+        seq_query = seq_query.filter(RiskPolicyManifestRecord.tier == payload.tier)
+    current_max_seq = seq_query.scalar()
     next_seq = int(current_max_seq or 0) + 1
     issued_at = datetime.now(timezone.utc)
     ttl_hours = payload.ttl_hours if payload.ttl_hours is not None else max(1, min(168, settings.fx_risk_manifest_ttl_hours))
@@ -477,6 +485,61 @@ def evaluate_intent(
     }
 
 
+def _observed_equity_watermarks(
+    db: Session,
+    workspace: str,
+    candidate_ids: set[str],
+    *,
+    account_currency: str,
+    usd_per_ccy: float,
+    now: datetime,
+) -> tuple[float | None, float | None]:
+    """Derive tamper-resistant equity watermarks from immutable ``broker.connection_succeeded`` audit events."""
+    ids = {item.strip() for item in candidate_ids if item and item.strip()}
+    if not ids:
+        return None, None
+    events = (
+        db.query(AuditEvent)
+        .filter(
+            AuditEvent.workspace == workspace,
+            AuditEvent.event_type == "broker.connection_succeeded",
+        )
+        .order_by(AuditEvent.created_at.asc(), AuditEvent.id.asc())
+        .all()
+    )
+    today_start = now.astimezone(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+    ccy = account_currency.strip().upper()
+    prior_obs: list[float] = []
+    today_obs: list[float] = []
+    for ev in events:
+        payload = ev.payload if isinstance(ev.payload, dict) else {}
+        ev_acct = str(payload.get("account_id") or "").strip()
+        if ev.run_id not in ids and ev_acct not in ids:
+            continue
+        ev_ccy = str(payload.get("currency") or "USD").strip().upper()
+        if ev_ccy != ccy:
+            continue
+        raw_val = _positive_finite(payload.get("equity")) or _positive_finite(payload.get("balance"))
+        if raw_val is None:
+            continue
+        eq_usd = raw_val * usd_per_ccy
+        ev_at = ev.created_at.astimezone(timezone.utc) if ev.created_at.tzinfo else ev.created_at.replace(tzinfo=timezone.utc)
+        if ev_at < today_start:
+            prior_obs.append(eq_usd)
+        else:
+            today_obs.append(eq_usd)
+    all_obs = prior_obs + today_obs
+    if not all_obs:
+        return None, None
+    observed_hwm = max(all_obs)
+    day_candidates: list[float] = []
+    if prior_obs:
+        day_candidates.append(prior_obs[-1])
+    if today_obs:
+        day_candidates.append(today_obs[0])
+    return max(day_candidates), observed_hwm
+
+
 def _deny_result(
     db: Session,
     *,
@@ -605,24 +668,41 @@ def evaluate_broker_order_risk(
         raw_equity = 1.0
 
     fx_at: datetime | None = None
+    usd_per_ccy = 1.0
     if ccy == "USD":
         equity_usd = raw_equity
     else:
         fx_entry = fx_rates.get(ccy)
-        usd_per_ccy = _positive_finite(fx_entry.get("usd_per_unit")) if isinstance(fx_entry, dict) else None
+        fx_rate_val = _positive_finite(fx_entry.get("usd_per_unit")) if isinstance(fx_entry, dict) else None
         fx_at = _parse_iso_utc(fx_entry.get("at")) if isinstance(fx_entry, dict) else None
-        if usd_per_ccy is None or fx_at is None:
+        if fx_rate_val is None or fx_at is None:
             return _deny_result(
                 db, actor=actor, workspace=workspace, order_id=order_id, stage=stage,
                 environment=environment, mode=mode, sub_code="ERR_MISSING_REQUIRED_INPUT",
                 reason=f"Missing FX conversion rate/timestamp for non-USD account currency {ccy}",
                 manifest_id=latest.id, now=now,
             )
+        usd_per_ccy = fx_rate_val
         equity_usd = raw_equity * usd_per_ccy
+
+    # Cross-check telemetry equity if explicitly supplied.
+    tel_equity = _positive_finite(acct_tel.get("equity_usd"))
+    if is_live and tel_equity is not None and abs(tel_equity - equity_usd) / max(equity_usd, 1.0) > 0.01:
+        return _deny_result(
+            db, actor=actor, workspace=workspace, order_id=order_id, stage=stage,
+            environment=environment, mode=mode, sub_code="ERR_ACCOUNT_MISMATCH",
+            reason=f"Telemetry equity_usd ({tel_equity:.2f}) disagrees with broker snapshot ({equity_usd:.2f})",
+            manifest_id=latest.id, now=now,
+        )
 
     day_start_eq = _positive_finite(acct_tel.get("day_start_equity_usd"))
     hwm_eq = _positive_finite(acct_tel.get("high_water_mark_usd"))
-    net_flows = _finite(acct_tel.get("net_cash_flows_today_usd")) or 0.0
+    raw_net_flows = _finite(acct_tel.get("net_cash_flows_today_usd")) or 0.0
+    # Unverified negative cash flows (withdrawals) could mask a trading loss; clamp to 0.0 on live.
+    net_flows = max(0.0, raw_net_flows) if is_live else raw_net_flows
+    observed_day_start, observed_hwm = _observed_equity_watermarks(
+        db, workspace, candidate_ids or {account_id}, account_currency=ccy, usd_per_ccy=usd_per_ccy, now=now,
+    )
     if day_start_eq is None or hwm_eq is None:
         if is_live:
             return _deny_result(
@@ -633,6 +713,11 @@ def evaluate_broker_order_risk(
             )
         day_start_eq = equity_usd
         hwm_eq = equity_usd
+    # Ratchet against immutable broker-observed watermarks so a tampered data file cannot erase losses.
+    if observed_day_start is not None:
+        day_start_eq = max(day_start_eq, observed_day_start)
+    if observed_hwm is not None:
+        hwm_eq = max(hwm_eq, observed_hwm)
 
     # Open positions: prefer explicit telemetry list, then adapter positions_get() list.
     raw_positions: list[Any] | None = None
@@ -707,7 +792,8 @@ def evaluate_broker_order_risk(
         p90_daily_vol = _positive_finite(sym_tel.get("p90_daily_vol"))
         vol_at = _parse_iso_utc(sym_tel.get("vol_at"))
 
-    quote_at = _parse_iso_utc(vmeta.get("quoteAt")) or (now if reference_price is not None else None)
+    # Never fabricate quote_at when the broker adapter omits it; missing quote_at fails closed.
+    quote_at = _parse_iso_utc(vmeta.get("quoteAt"))
     checked_at = snapshot_at.astimezone(timezone.utc) if snapshot_at and snapshot_at.tzinfo else (snapshot_at.replace(tzinfo=timezone.utc) if snapshot_at else now)
     stop_dist = abs(reference_price - stop_loss) if reference_price is not None and reference_price > 0 else None
     spread = (ask - bid) if bid is not None and ask is not None and ask >= bid else None
@@ -781,6 +867,10 @@ def evaluate_broker_order_risk(
         "policySeq": verdict.policy_seq,
         "manifestId": latest.id,
         "equityUsedUsd": equity_usd,
+        "dayStartEquityUsedUsd": day_start_eq,
+        "hwmEquityUsedUsd": hwm_eq,
+        "observedDayStartEquityUsd": observed_day_start,
+        "observedHwmEquityUsd": observed_hwm,
         "evaluatedAt": now.isoformat(),
     }
     append_audit(db, "broker.order_risk_evaluated", actor, order_id, result, workspace=workspace)
