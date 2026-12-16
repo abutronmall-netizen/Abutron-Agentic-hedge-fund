@@ -162,25 +162,44 @@ def _load_telemetry() -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
-def _load_seeded_baseline(candidate_ids: set[str]) -> tuple[float | None, float | None]:
-    """Load optional read-only operator-seeded watermarks ({account_id: {day_start_equity_usd, high_water_mark_usd}})."""
+def _load_seeded_baseline(candidate_ids: set[str]) -> tuple[float | None, float | None, str | None]:
+    """Load optional read-only operator-seeded watermarks ({account_id: {day_start_equity_usd, high_water_mark_usd}}).
+
+    When ``FX_RISK_BASELINE_FILE`` is unset, returns ``(None, None, None)``. When configured,
+    missing, unreadable, malformed, or invalid numeric entries return a fail-closed error string.
+    """
     raw_path = (settings.fx_risk_baseline_file or "").strip()
     if not raw_path:
-        return None, None
+        return None, None, None
     path = Path(raw_path)
     if not path.is_file():
-        return None, None
+        return None, None, f"FX_RISK_BASELINE_FILE not found: {path.name}"
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None, None
+    except (OSError, ValueError) as exc:
+        return None, None, f"FX_RISK_BASELINE_FILE is unreadable or invalid JSON ({type(exc).__name__})"
     if not isinstance(data, dict):
-        return None, None
+        return None, None, "FX_RISK_BASELINE_FILE root must be a JSON object"
     for cid in sorted(candidate_ids):
+        if cid not in data:
+            continue
         entry = data.get(cid)
-        if isinstance(entry, dict):
-            return _positive_finite(entry.get("day_start_equity_usd")), _positive_finite(entry.get("high_water_mark_usd"))
-    return None, None
+        if not isinstance(entry, dict):
+            return None, None, f"FX_RISK_BASELINE_FILE entry for {cid!r} must be a JSON object"
+        day_start: float | None = None
+        hwm: float | None = None
+        if entry.get("day_start_equity_usd") is not None:
+            raw_ds = entry.get("day_start_equity_usd")
+            day_start = None if isinstance(raw_ds, bool) else _positive_finite(raw_ds)
+            if day_start is None:
+                return None, None, f"FX_RISK_BASELINE_FILE entry for {cid!r} has invalid day_start_equity_usd"
+        if entry.get("high_water_mark_usd") is not None:
+            raw_hwm = entry.get("high_water_mark_usd")
+            hwm = None if isinstance(raw_hwm, bool) else _positive_finite(raw_hwm)
+            if hwm is None:
+                return None, None, f"FX_RISK_BASELINE_FILE entry for {cid!r} has invalid high_water_mark_usd"
+        return day_start, hwm, None
+    return None, None, None
 
 
 def _canon_symbol(symbol: str) -> str:
@@ -532,8 +551,14 @@ def _observed_equity_watermarks(
     account_currency: str,
     usd_per_ccy: float,
     now: datetime,
+    broker_balance_deals: list[tuple[datetime, float]] | None = None,
 ) -> tuple[float | None, float | None]:
-    """Derive tamper-resistant equity watermarks from immutable ``broker.connection_succeeded`` audit events."""
+    """Derive tamper-resistant equity watermarks from immutable ``broker.connection_succeeded`` audit events.
+
+    ``broker_balance_deals`` holds broker-verified ``(deal_at_utc, amount_usd)`` entries from today's
+    deal history so deposits recorded before ``today_obs[0]`` are not double-counted when computing
+    the daily loss percentage.
+    """
     ids = {item.strip() for item in candidate_ids if item and item.strip()}
     if not ids:
         return None, None
@@ -548,8 +573,10 @@ def _observed_equity_watermarks(
     )
     today_start = now.astimezone(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
     ccy = account_currency.strip().upper()
+    deals = broker_balance_deals or []
     prior_obs: list[float] = []
-    today_obs: list[float] = []
+    today_raw_obs: list[float] = []
+    today_adj_obs: list[float] = []
     for ev in events:
         payload = ev.payload if isinstance(ev.payload, dict) else {}
         ev_acct = str(payload.get("account_id") or "").strip()
@@ -566,17 +593,21 @@ def _observed_equity_watermarks(
         if ev_at < today_start:
             prior_obs.append(eq_usd)
         else:
-            today_obs.append(eq_usd)
-    all_obs = prior_obs + today_obs
+            today_raw_obs.append(eq_usd)
+            cf_before = sum(amt for d_at, amt in deals if d_at <= ev_at)
+            adj_eq = eq_usd - cf_before
+            if adj_eq > 0:
+                today_adj_obs.append(adj_eq)
+    all_obs = prior_obs + today_raw_obs
     if not all_obs:
         return None, None
     observed_hwm = max(all_obs)
     day_candidates: list[float] = []
     if prior_obs:
         day_candidates.append(prior_obs[-1])
-    if today_obs:
-        day_candidates.append(today_obs[0])
-    return max(day_candidates), observed_hwm
+    if today_adj_obs:
+        day_candidates.append(today_adj_obs[0])
+    return (max(day_candidates) if day_candidates else None), observed_hwm
 
 
 def _deny_result(
@@ -734,13 +765,53 @@ def evaluate_broker_order_risk(
             manifest_id=latest.id, now=now,
         )
 
+    if is_live and vmeta.get("historyDealsUnknown"):
+        return _deny_result(
+            db, actor=actor, workspace=workspace, order_id=order_id, stage=stage,
+            environment=environment, mode=mode, sub_code="ERR_MISSING_REQUIRED_INPUT",
+            reason="Broker-verified daily deal history is unavailable; cannot verify starting balance or cash flows",
+            manifest_id=latest.id, now=now,
+        )
+
+    broker_balance_deals: list[tuple[datetime, float]] = []
+    raw_balance_deals = vmeta.get("historyBalanceDeals")
+    if isinstance(raw_balance_deals, list):
+        for deal_entry in raw_balance_deals:
+            if not isinstance(deal_entry, dict):
+                if is_live:
+                    return _deny_result(
+                        db, actor=actor, workspace=workspace, order_id=order_id, stage=stage,
+                        environment=environment, mode=mode, sub_code="ERR_MISSING_REQUIRED_INPUT",
+                        reason="Malformed historyBalanceDeals entry from broker adapter",
+                        manifest_id=latest.id, now=now,
+                    )
+                continue
+            d_at = _parse_iso_utc(deal_entry.get("at"))
+            raw_amt = deal_entry.get("amount")
+            d_amt = None if isinstance(raw_amt, bool) else _finite(raw_amt)
+            if d_at is None or d_amt is None:
+                if is_live:
+                    return _deny_result(
+                        db, actor=actor, workspace=workspace, order_id=order_id, stage=stage,
+                        environment=environment, mode=mode, sub_code="ERR_MISSING_REQUIRED_INPUT",
+                        reason="Broker balance deal lacks valid timestamp or finite amount",
+                        manifest_id=latest.id, now=now,
+                    )
+                continue
+            broker_balance_deals.append((d_at, d_amt * usd_per_ccy))
+
     day_start_eq = _positive_finite(acct_tel.get("day_start_equity_usd"))
     hwm_eq = _positive_finite(acct_tel.get("high_water_mark_usd"))
     raw_net_flows = _finite(acct_tel.get("net_cash_flows_today_usd")) or 0.0
-    # Unverified negative cash flows (withdrawals) could mask a trading loss; clamp to 0.0 on live.
+    hist_flows_raw = _finite(vmeta.get("historyNetCashFlowsToday"))
+    hist_flows_usd = hist_flows_raw * usd_per_ccy if hist_flows_raw is not None else None
+    # Unverified negative cash flows (withdrawals) could mask a trading loss; clamp unverified telemetry >= 0 on live.
     net_flows = max(0.0, raw_net_flows) if is_live else raw_net_flows
+    if hist_flows_usd is not None and hist_flows_usd > 0:
+        net_flows = max(net_flows, hist_flows_usd)
     observed_day_start, observed_hwm = _observed_equity_watermarks(
         db, workspace, candidate_ids or {account_id}, account_currency=ccy, usd_per_ccy=usd_per_ccy, now=now,
+        broker_balance_deals=broker_balance_deals,
     )
     if day_start_eq is None or hwm_eq is None:
         if is_live:
@@ -754,7 +825,13 @@ def evaluate_broker_order_risk(
         hwm_eq = equity_usd
     # Ratchet against immutable broker-observed watermarks, operator-seeded baseline, and MT5 deal history
     # so neither a tampered data file nor an early loss before first connection can erase losses.
-    seeded_day_start, seeded_hwm = _load_seeded_baseline(candidate_ids or {account_id})
+    seeded_day_start, seeded_hwm, baseline_err = _load_seeded_baseline(candidate_ids or {account_id})
+    if baseline_err is not None:
+        return _deny_result(
+            db, actor=actor, workspace=workspace, order_id=order_id, stage=stage,
+            environment=environment, mode=mode, sub_code="ERR_MISSING_REQUIRED_INPUT",
+            reason=baseline_err, manifest_id=latest.id, now=now,
+        )
     hist_start_raw = _positive_finite(vmeta.get("historyDayStartBalance"))
     hist_day_start_usd = hist_start_raw * usd_per_ccy if hist_start_raw is not None else None
     if observed_day_start is not None:
@@ -876,7 +953,10 @@ def evaluate_broker_order_risk(
         vol_at = _parse_iso_utc(sym_tel.get("vol_at"))
 
     # Reject missing/negative/invalid broker UTC offsets as defense-in-depth so stale quotes cannot look fresh.
-    if is_live and vmeta.get("quoteTimestampBasis") == "mt5-tick-time-assume-utc":
+    if is_live and (
+        vmeta.get("quoteTimestampBasis") == "mt5-tick-time-assume-utc"
+        or vmeta.get("serverUtcOffsetConfigured") is False
+    ):
         return _deny_result(
             db, actor=actor, workspace=workspace, order_id=order_id, stage=stage,
             environment=environment, mode=mode, sub_code="ERR_MISSING_REQUIRED_INPUT",

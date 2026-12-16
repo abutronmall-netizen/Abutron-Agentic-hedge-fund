@@ -159,7 +159,7 @@ class MT5Adapter(BrokerAdapter):
         if isinstance(tick_time, (int, float)) and tick_time > 0:
             from datetime import datetime, timezone
             metadata["quoteAt"] = datetime.fromtimestamp(float(tick_time) - server_utc_offset, tz=timezone.utc).isoformat()
-            metadata["quoteTimestampBasis"] = "utc-adjusted" if server_utc_offset else "mt5-tick-time-assume-utc"
+            metadata["quoteTimestampBasis"] = "utc-adjusted" if raw_offset else "mt5-tick-time-assume-utc"
         copy_rates = getattr(mt5, "copy_rates_from_pos", None)
         timeframe_d1 = getattr(mt5, "TIMEFRAME_D1", None)
         if callable(copy_rates) and timeframe_d1 is not None:
@@ -239,15 +239,21 @@ class MT5Adapter(BrokerAdapter):
         else:
             metadata["pendingOrdersUnknown"] = True
         history_deals_get = getattr(mt5, "history_deals_get", None)
-        if callable(history_deals_get) and account is not None and getattr(account, "balance", None) is not None:
+        if not callable(history_deals_get) or account is None or getattr(account, "balance", None) is None:
+            metadata["historyDealsUnknown"] = True
+        else:
             from datetime import datetime, timedelta, timezone
             now_utc = datetime.now(timezone.utc)
             day_start_utc = now_utc.replace(hour=0, minute=0, second=0, microsecond=0)
             offset_td = timedelta(seconds=server_utc_offset)
             raw_deals = history_deals_get(day_start_utc + offset_td, now_utc + offset_td + timedelta(seconds=60))
-            if raw_deals is not None:
+            if raw_deals is None:
+                metadata["historyDealsUnknown"] = True
+            else:
                 trade_pnl = 0.0
                 cash_flows = 0.0
+                balance_deals: list[dict[str, Any]] = []
+                deals_complete = True
                 for deal in raw_deals:
                     deal_type = int(getattr(deal, "type", -1))
                     d_profit = float(getattr(deal, "profit", 0) or 0)
@@ -255,13 +261,23 @@ class MT5Adapter(BrokerAdapter):
                     d_comm = float(getattr(deal, "commission", 0) or 0)
                     d_fee = float(getattr(deal, "fee", 0) or 0)
                     if deal_type == 2:  # DEAL_TYPE_BALANCE (deposit / withdrawal)
-                        cash_flows += d_profit
+                        net_amt = d_profit + d_comm + d_fee
+                        cash_flows += net_amt
+                        deal_time = getattr(deal, "time", None)
+                        if isinstance(deal_time, (int, float)) and not isinstance(deal_time, bool) and deal_time > 0:
+                            deal_at = datetime.fromtimestamp(float(deal_time) - server_utc_offset, tz=timezone.utc).isoformat()
+                            balance_deals.append({"at": deal_at, "amount": net_amt})
+                        elif net_amt != 0:
+                            deals_complete = False
                     elif deal_type in (0, 1):  # DEAL_TYPE_BUY / DEAL_TYPE_SELL
                         trade_pnl += d_profit + d_swap + d_comm + d_fee
                 implied_start = float(account.balance) - trade_pnl - cash_flows
-                if implied_start > 0:
+                if implied_start > 0 and deals_complete:
                     metadata["historyDayStartBalance"] = implied_start
                     metadata["historyNetCashFlowsToday"] = cash_flows
+                    metadata["historyBalanceDeals"] = balance_deals
+                else:
+                    metadata["historyDealsUnknown"] = True
         validation = BrokerValidation(
             symbol=symbol, bid=bid, ask=ask, reference_price=reference,
             estimated_notional=notional, notional_currency=str(getattr(account, "currency", "")),
