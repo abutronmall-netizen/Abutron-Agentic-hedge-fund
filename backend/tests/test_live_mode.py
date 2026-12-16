@@ -20,7 +20,6 @@ from abutron_risk_core import (
 )
 from app.audit import verify_audit_chain
 from app.config import settings
-from app.db import SessionLocal
 from app.models import AuditEvent
 from app.services import broker as broker_service
 from app.services import fx_risk as fx_risk_service
@@ -483,6 +482,15 @@ def test_mt5_computes_d1_p90_vol_and_reads_open_positions():
             BrokerOrderRequest(client_order_id="live-no-off", symbol="EURUSD", side="buy", volume_lots=0.01, stop_loss=1.0770)
         )
 
+    # Explicit SERVER_UTC_OFFSET_SECONDS="0" on a UTC live broker MUST be accepted (utc-adjusted, not assume-utc)
+    utc_val = MT5Adapter(live_cfg, {"LOGIN": "123", "PASSWORD": "pw", "SERVER": "Live", "SERVER_UTC_OFFSET_SECONDS": "0"}, module=LiveOffsetMT5()).validate_order(
+        BrokerOrderRequest(client_order_id="live-utc-zero", symbol="EURUSD", side="buy", volume_lots=0.01, stop_loss=1.0770)
+    )
+    assert utc_val.metadata["serverUtcOffsetSeconds"] == 0
+    assert utc_val.metadata["serverUtcOffsetConfigured"] is True
+    assert utc_val.metadata["quoteTimestampBasis"] == "utc-adjusted"
+    assert utc_val.metadata["historyDealsUnknown"] is True
+
     # history_deals_get() recovers implied day-start balance after an early -$2,000 loss
     class DealHistMT5(TelemetryMT5):
         def account_info(self):
@@ -495,6 +503,47 @@ def test_mt5_computes_d1_p90_vol_and_reads_open_positions():
         BrokerOrderRequest(client_order_id="tel-hist", symbol="EURUSD", side="buy", volume_lots=0.01, stop_loss=1.0770)
     )
     assert hist_val.metadata["historyDayStartBalance"] == pytest.approx(10_000.0)
+    assert hist_val.metadata.get("historyDealsUnknown") is None
+
+    # history_deals_get() returning None or balance deal lacking timestamp must flag historyDealsUnknown
+    class BrokenHistMT5(TelemetryMT5):
+        def history_deals_get(self, _start, _end):
+            return None
+
+    broken_val = MT5Adapter(cfg, {"LOGIN": "123", "PASSWORD": "pw", "SERVER": "Demo", "SERVER_UTC_OFFSET_SECONDS": "7200"}, module=BrokenHistMT5()).validate_order(
+        BrokerOrderRequest(client_order_id="tel-hist-none", symbol="EURUSD", side="buy", volume_lots=0.01, stop_loss=1.0770)
+    )
+    assert broken_val.metadata["historyDealsUnknown"] is True
+
+    class TimelessDepositMT5(TelemetryMT5):
+        def account_info(self):
+            return SimpleNamespace(login=123, trade_mode=0, server="Demo", currency="USD", balance=10_500.0, equity=10_500.0, margin_free=10_300.0)
+
+        def history_deals_get(self, _start, _end):
+            return [SimpleNamespace(type=2, profit=500.0, swap=0.0, commission=0.0, fee=0.0)]
+
+    timeless_val = MT5Adapter(cfg, {"LOGIN": "123", "PASSWORD": "pw", "SERVER": "Demo", "SERVER_UTC_OFFSET_SECONDS": "7200"}, module=TimelessDepositMT5()).validate_order(
+        BrokerOrderRequest(client_order_id="tel-dep-notime", symbol="EURUSD", side="buy", volume_lots=0.01, stop_loss=1.0770)
+    )
+    assert timeless_val.metadata["historyDealsUnknown"] is True
+
+    # Deposit deal with valid timestamp emits historyBalanceDeals in UTC
+    now_ts = datetime.now(timezone.utc).timestamp()
+
+    class DepositHistMT5(TelemetryMT5):
+        def account_info(self):
+            return SimpleNamespace(login=123, trade_mode=0, server="Demo", currency="USD", balance=10_500.0, equity=10_500.0, margin_free=10_300.0)
+
+        def history_deals_get(self, _start, _end):
+            return [SimpleNamespace(type=2, time=now_ts + 7200 - 300, profit=500.0, swap=0.0, commission=0.0, fee=0.0)]
+
+    dep_val = MT5Adapter(cfg, {"LOGIN": "123", "PASSWORD": "pw", "SERVER": "Demo", "SERVER_UTC_OFFSET_SECONDS": "7200"}, module=DepositHistMT5()).validate_order(
+        BrokerOrderRequest(client_order_id="tel-dep-ok", symbol="EURUSD", side="buy", volume_lots=0.01, stop_loss=1.0770)
+    )
+    assert dep_val.metadata["historyDayStartBalance"] == pytest.approx(10_000.0)
+    assert dep_val.metadata["historyNetCashFlowsToday"] == pytest.approx(500.0)
+    assert len(dep_val.metadata["historyBalanceDeals"]) == 1
+    assert dep_val.metadata["historyBalanceDeals"][0]["amount"] == pytest.approx(500.0)
 
 
 def test_control_plane_live_always_enforces_kill_switch_required_and_telemetry_approves(client, tmp_path: Path, monkeypatch):
@@ -509,6 +558,10 @@ def test_control_plane_live_always_enforces_kill_switch_required_and_telemetry_a
             self.positions_unknown = False
             self.pending_unknown = False
             self.utc_offset: int | None = 0
+            self.history_unknown = False
+            self.history_day_start: float | None = None
+            self.history_net_flows: float | None = None
+            self.history_balance_deals: list[dict] | None = None
 
         def check_connection(self):
             return BrokerAccountSnapshot(
@@ -535,6 +588,14 @@ def test_control_plane_live_always_enforces_kill_switch_required_and_telemetry_a
                 meta["pendingOrdersUnknown"] = True
             elif self.pending_orders is not None:
                 meta["pendingOrders"] = self.pending_orders
+            if self.history_unknown:
+                meta["historyDealsUnknown"] = True
+            if self.history_day_start is not None:
+                meta["historyDayStartBalance"] = self.history_day_start
+            if self.history_net_flows is not None:
+                meta["historyNetCashFlowsToday"] = self.history_net_flows
+            if self.history_balance_deals is not None:
+                meta["historyBalanceDeals"] = self.history_balance_deals
             return BrokerValidation(
                 symbol=request.symbol,
                 bid=1.0799,
@@ -852,7 +913,115 @@ def test_control_plane_live_always_enforces_kill_switch_required_and_telemetry_a
     assert early_loss.status_code == 201
     assert early_loss.json()["status"] == "blocked"
     assert early_loss.json()["riskSnapshot"]["fxRiskVerdict"]["subCode"] == "ERR_DAILY_LOSS_LIMIT_BREACHED"
+
+    # Bad/missing/malformed FX_RISK_BASELINE_FILE must fail closed instead of being silently ignored
+    baseline_file.write_text("{not valid json", encoding="utf-8")
+    bad_json = client.post(
+        f"/api/v1/brokers/accounts/{account_id}/orders/validate",
+        json={"clientOrderId": "live-bad-base-json", "symbol": "EURUSD", "side": "buy", "volumeLots": 0.01, "stopLoss": 1.0770},
+    )
+    assert bad_json.status_code == 201
+    assert bad_json.json()["status"] == "blocked"
+    assert bad_json.json()["riskSnapshot"]["fxRiskVerdict"]["subCode"] == "ERR_MISSING_REQUIRED_INPUT"
+
+    baseline_file.write_text(json.dumps({"9839": {"day_start_equity_usd": -500.0}}), encoding="utf-8")
+    bad_num = client.post(
+        f"/api/v1/brokers/accounts/{account_id}/orders/validate",
+        json={"clientOrderId": "live-bad-base-num", "symbol": "EURUSD", "side": "buy", "volumeLots": 0.01, "stopLoss": 1.0770},
+    )
+    assert bad_num.status_code == 201
+    assert bad_num.json()["status"] == "blocked"
+    assert bad_num.json()["riskSnapshot"]["fxRiskVerdict"]["subCode"] == "ERR_MISSING_REQUIRED_INPUT"
+
+    missing_base = replace(live_settings, fx_risk_baseline_file=str(tmp_path / "does-not-exist.json"))
+    monkeypatch.setattr(fx_risk_service, "settings", missing_base)
+    miss_res = client.post(
+        f"/api/v1/brokers/accounts/{account_id}/orders/validate",
+        json={"clientOrderId": "live-miss-base", "symbol": "EURUSD", "side": "buy", "volumeLots": 0.01, "stopLoss": 1.0770},
+    )
+    assert miss_res.status_code == 201
+    assert miss_res.json()["status"] == "blocked"
+    assert miss_res.json()["riskSnapshot"]["fxRiskVerdict"]["subCode"] == "ERR_MISSING_REQUIRED_INPUT"
     monkeypatch.setattr(fx_risk_service, "settings", live_settings)
+
+    # historyDealsUnknown=True must fail closed on live orders
+    fake.history_unknown = True
+    hist_unk = client.post(
+        f"/api/v1/brokers/accounts/{account_id}/orders/validate",
+        json={"clientOrderId": "live-hist-unk", "symbol": "EURUSD", "side": "buy", "volumeLots": 0.01, "stopLoss": 1.0770},
+    )
+    assert hist_unk.status_code == 201
+    assert hist_unk.json()["status"] == "blocked"
+    assert hist_unk.json()["riskSnapshot"]["fxRiskVerdict"]["subCode"] == "ERR_MISSING_REQUIRED_INPUT"
+    fake.history_unknown = False
+
+    # Same-day deposit before an audit observation must NOT be double-counted as a false daily loss
+    from app.audit import append_audit
+    from app.db import SessionLocal
+
+    dep_time = datetime.now(timezone.utc) - timedelta(minutes=5)
+    with SessionLocal() as db:
+        append_audit(
+            db, "broker.connection_succeeded", "owner", "acct-dep-only",
+            {"account_id": "acct-dep-only", "currency": "USD", "equity": 10_500.0, "balance": 10_500.0},
+            workspace="dep-ws",
+        )
+        db.commit()
+        obs_ds, obs_hwm = fx_risk_service._observed_equity_watermarks(
+            db, "dep-ws", {"acct-dep-only"},
+            account_currency="USD", usd_per_ccy=1.0, now=datetime.now(timezone.utc),
+            broker_balance_deals=[(dep_time, 500.0)],
+        )
+        assert obs_ds == pytest.approx(10_000.0)
+        assert obs_hwm == pytest.approx(10_500.0)
+        # Without broker_balance_deals, the unadjusted post-deposit snapshot is 10_500 (proves fix matters!)
+        unadj_ds, _ = fx_risk_service._observed_equity_watermarks(
+            db, "dep-ws", {"acct-dep-only"},
+            account_currency="USD", usd_per_ccy=1.0, now=datetime.now(timezone.utc),
+        )
+        assert unadj_ds == pytest.approx(10_500.0)
+
+    # Also verify end-to-end API path passes cleanly with a broker-verified deposit and zero false daily loss
+    fake.equity = 10_500.0
+    fake.balance = 10_500.0
+    fake.history_day_start = 10_000.0
+    fake.history_net_flows = 500.0
+    fake.history_balance_deals = [{"at": dep_time.isoformat(), "amount": 500.0}]
+    assert client.post(f"/api/v1/brokers/accounts/{account_id}/check").status_code == 200
+    _write_telemetry(telemetry_file, news_blackout=False, open_positions=[], day_start=10_000.0, hwm=10_500.0, net_cash_flows=500.0, equity_usd=10_500.0)
+    dep_ok = client.post(
+        f"/api/v1/brokers/accounts/{account_id}/orders/validate",
+        json={"clientOrderId": "live-dep-no-dbl", "symbol": "EURUSD", "side": "buy", "volumeLots": 0.01, "stopLoss": 1.0770},
+    )
+    assert dep_ok.status_code == 201
+    assert dep_ok.json()["status"] == "validated", dep_ok.json()
+    verdict_dep = dep_ok.json()["riskSnapshot"]["fxRiskVerdict"]
+    assert verdict_dep["dayStartEquityUsedUsd"] == pytest.approx(10_000.0)
+
+    # Even if telemetry omits the deposit (net_cash_flows=0), broker-verified history still counts it
+    # and does NOT falsely double-count it against day_start_eq (so a -$300 loss + $500 deposit = -$300, blocked!)
+    fake.equity = 10_200.0
+    fake.balance = 10_200.0
+    fake.history_day_start = 10_000.0
+    fake.history_net_flows = 500.0
+    assert client.post(f"/api/v1/brokers/accounts/{account_id}/check").status_code == 200
+    _write_telemetry(telemetry_file, news_blackout=False, open_positions=[], day_start=10_000.0, hwm=10_500.0, net_cash_flows=0.0, equity_usd=10_200.0)
+    dep_loss = client.post(
+        f"/api/v1/brokers/accounts/{account_id}/orders/validate",
+        json={"clientOrderId": "live-dep-plus-loss", "symbol": "EURUSD", "side": "buy", "volumeLots": 0.01, "stopLoss": 1.0770},
+    )
+    assert dep_loss.status_code == 201
+    assert dep_loss.json()["status"] == "blocked", dep_loss.json()
+    assert dep_loss.json()["riskSnapshot"]["fxRiskVerdict"]["subCode"] == "ERR_DAILY_LOSS_LIMIT_BREACHED"
+
+    # Restore fake defaults for remaining assertions
+    fake.equity = 10_000.0
+    fake.balance = 9_500.0
+    fake.history_day_start = None
+    fake.history_net_flows = None
+    fake.history_balance_deals = None
+    assert client.post(f"/api/v1/brokers/accounts/{account_id}/check").status_code == 200
+    _write_telemetry(telemetry_file, news_blackout=False, open_positions=[])
 
     # 12. Raising kill switch flips /health, /auth/session, /system/config, and halts live validation immediately!
     kill_file.write_text("halt", encoding="utf-8")
