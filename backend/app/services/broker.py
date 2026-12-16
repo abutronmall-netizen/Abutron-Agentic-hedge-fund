@@ -57,6 +57,8 @@ def server_live_routing_configured() -> bool:
     return bool(
         settings.broker_live_execution_enabled
         and settings.broker_live_confirm_phrase == LIVE_CONFIRM_PHRASE
+        and settings.broker_live_allow_file.strip()
+        and settings.broker_live_kill_file.strip()
     )
 
 
@@ -92,8 +94,13 @@ def _live_account_gate(db: Session, account: BrokerAccount) -> tuple[bool, str]:
     if settings.broker_live_confirm_phrase != LIVE_CONFIRM_PHRASE:
         return False, f"BROKER_LIVE_CONFIRM_PHRASE must equal {LIVE_CONFIRM_PHRASE!r}"
     kill_path = settings.broker_live_kill_file.strip()
-    if kill_path and Path(kill_path).exists():
-        return False, f"Live kill-switch file present: {Path(kill_path).name}"
+    if not kill_path:
+        return False, "BROKER_LIVE_KILL_FILE must be explicitly configured for live routing (kill switch cannot be skipped)"
+    kp = Path(kill_path)
+    if not kp.parent.is_dir():
+        return False, f"BROKER_LIVE_KILL_FILE parent directory does not exist: {kp.parent}"
+    if kp.exists():
+        return False, f"Live kill-switch file present: {kp.name}"
     risk = db.get(RiskPolicy, account.workspace)
     if risk and risk.strategies_paused:
         return False, "Emergency halt is active; live routing is halted"
@@ -146,8 +153,12 @@ def broker_capabilities() -> dict:
         "liveExecutionEnabled": settings.broker_live_execution_enabled,
         "liveManifestSigningEnabled": settings.fx_live_manifest_signing_enabled,
         "liveAllowFileConfigured": bool(settings.broker_live_allow_file.strip()),
+        "liveKillFileConfigured": bool(settings.broker_live_kill_file.strip()),
         "liveKillFileActive": bool(settings.broker_live_kill_file.strip() and Path(settings.broker_live_kill_file.strip()).exists()),
         "demoExecutionEnabled": settings.broker_demo_execution_enabled,
+        "liveRiskEnforcementMode": "enforce",
+        "demoRiskEnforcementMode": (settings.fx_risk_enforcement_mode or "shadow").strip().lower(),
+        "telemetryFileConfigured": bool((settings.fx_risk_telemetry_file or "").strip()),
         "fxRiskEnforcementMode": (settings.fx_risk_enforcement_mode or "shadow").strip().lower(),
         "autonomousBrokerRouting": False,
         "submissionWorkflow": "persisted-intent → 5-gate live check (if live) → stop-loss & fx-risk evaluation → admin confirmation → single submission → reconciliation",
@@ -410,6 +421,7 @@ def _run_fx_risk_check(
         daily_orders_count=_daily_attempts(db, account),
         strategies_paused=strategies_paused,
         stage=stage,
+        validation_metadata=validation.metadata,
     )
 
 
@@ -472,7 +484,7 @@ def validate_broker_order(db: Session, account: BrokerAccount, payload: BrokerOr
         stage="validate",
     )
     order.risk_snapshot = {**order.risk_snapshot, "fxRiskVerdict": fx_verdict}
-    if fx_verdict["enforcementMode"] == "enforce" and fx_verdict["wouldBlock"]:
+    if (account.environment == "live" or fx_verdict["enforcementMode"] == "enforce") and fx_verdict["wouldBlock"]:
         return _block_order(db, order, f"FX risk policy denied order ({fx_verdict['subCode']}): {fx_verdict['reason']}", actor)
     order.status = "validated"
     order.validated_at = datetime.now(timezone.utc)
@@ -571,7 +583,7 @@ def submit_broker_order(db: Session, order: BrokerOrder, actor: str, *, confirma
         stage="pre_send",
     )
     order.risk_snapshot = {**order.risk_snapshot, "fxRiskVerdict": fx_verdict}
-    if fx_verdict["enforcementMode"] == "enforce" and fx_verdict["wouldBlock"]:
+    if (is_live or fx_verdict["enforcementMode"] == "enforce") and fx_verdict["wouldBlock"]:
         return _block_order(db, order, f"FX risk policy denied order ({fx_verdict['subCode']}): {fx_verdict['reason']}", actor)
     order.submission_attempted = True
     order.submitted_at = datetime.now(timezone.utc)

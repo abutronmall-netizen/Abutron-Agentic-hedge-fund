@@ -126,10 +126,76 @@ class MT5Adapter(BrokerAdapter):
         }
         notional = request.volume_lots * float(info.trade_contract_size) * reference
         account = mt5.account_info()
+        metadata: dict = {
+            "volumeMin": minimum,
+            "volumeMax": maximum,
+            "volumeStep": step,
+            "contractSize": float(info.trade_contract_size),
+            "notionalBasis": "lots × contract size × executable reference price; estimate only",
+        }
+        tick_time = getattr(tick, "time", None)
+        if isinstance(tick_time, (int, float)) and tick_time > 0:
+            from datetime import datetime, timezone
+            metadata["quoteAt"] = datetime.fromtimestamp(float(tick_time), tz=timezone.utc).isoformat()
+        copy_rates = getattr(mt5, "copy_rates_from_pos", None)
+        timeframe_d1 = getattr(mt5, "TIMEFRAME_D1", None)
+        if callable(copy_rates) and timeframe_d1 is not None:
+            from datetime import datetime, timezone
+            rates = copy_rates(symbol, timeframe_d1, 0, 61)
+            if rates is not None and len(rates) >= 20:
+                ratios: list[float] = []
+                for idx in range(1, len(rates)):
+                    prev_close = float(rates[idx - 1]["close"])
+                    high = float(rates[idx]["high"])
+                    low = float(rates[idx]["low"])
+                    if prev_close > 0:
+                        tr = max(high - low, abs(high - prev_close), abs(low - prev_close))
+                        ratios.append(tr / prev_close)
+                if len(ratios) >= 15:
+                    ratios.sort()
+                    p90_idx = min(len(ratios) - 1, int(0.9 * (len(ratios) - 1)))
+                    bar_time = rates[-1]["time"]
+                    metadata["p90DailyVol"] = float(ratios[p90_idx])
+                    metadata["volBarTime"] = datetime.fromtimestamp(float(bar_time), tz=timezone.utc).isoformat()
+                    metadata["volAt"] = metadata.get("quoteAt") or datetime.now(timezone.utc).isoformat()
+        positions_get = getattr(mt5, "positions_get", None)
+        if callable(positions_get):
+            raw_positions = positions_get()
+            if raw_positions is not None:
+                parsed_positions: list[dict] = []
+                for pos in raw_positions:
+                    pos_sym = str(getattr(pos, "symbol", "")).upper()
+                    pos_vol = float(getattr(pos, "volume", 0) or 0)
+                    pos_entry = float(getattr(pos, "price_open", 0) or 0)
+                    pos_sl = float(getattr(pos, "sl", 0) or 0)
+                    pos_side = "buy" if int(getattr(pos, "type", 0)) == 0 else "sell"
+                    pos_info = mt5.symbol_info(pos_sym)
+                    contract_sz = float(getattr(pos_info, "trade_contract_size", 0) or 0) if pos_info else 0.0
+                    pos_notional_quote = pos_vol * contract_sz * pos_entry if contract_sz > 0 and pos_entry > 0 else None
+                    # Compute USD stop risk only when quote currency is USD (otherwise leave None -> fail closed unless telemetry converts).
+                    stop_risk_usd = None
+                    if pos_sl > 0 and pos_entry > 0 and contract_sz > 0 and pos_sym.endswith("USD"):
+                        stop_risk_usd = abs(pos_entry - pos_sl) * contract_sz * pos_vol
+                    elif pos_sl > 0 and pos_entry > 0 and contract_sz > 0 and pos_sym.startswith("USD") and len(pos_sym) == 6:
+                        stop_risk_usd = (abs(pos_entry - pos_sl) / pos_entry) * contract_sz * pos_vol
+                    parsed_positions.append({
+                        "symbol": pos_sym,
+                        "side": pos_side,
+                        "volume_lots": pos_vol,
+                        "notional_usd": (
+                            pos_notional_quote
+                            if pos_sym.endswith("USD")
+                            else (pos_vol * contract_sz if pos_sym.startswith("USD") and len(pos_sym) == 6 and contract_sz > 0 else None)
+                        ),
+                        "stop_risk_usd": stop_risk_usd,
+                        "p90_daily_vol": None,
+                        "magic": int(getattr(pos, "magic", 0) or 0),
+                    })
+                metadata["openPositions"] = parsed_positions
         validation = BrokerValidation(
             symbol=symbol, bid=bid, ask=ask, reference_price=reference,
             estimated_notional=notional, notional_currency=str(getattr(account, "currency", "")),
-            metadata={"volumeMin": minimum, "volumeMax": maximum, "volumeStep": step, "contractSize": float(info.trade_contract_size), "notionalBasis": "lots × contract size × executable reference price; estimate only"},
+            metadata=metadata,
         )
         return order_request, validation
 

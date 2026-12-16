@@ -370,7 +370,75 @@ def test_adapter_and_schema_require_protective_stop_loss(monkeypatch):
     assert new_order.relativeStopLoss == 500
 
 
-def test_control_plane_5_gate_live_unlock_with_sl_and_risk_checker(client, tmp_path: Path, monkeypatch):
+def _write_telemetry(path: Path, *, news_blackout: bool = False, news_age_s: int = 5, p90_vol: float = 0.008, vol_age_s: int = 5, account_id: str = "9839", include_account: bool = True, open_positions: list | None = None, day_start: float = 10_000.0, hwm: float = 10_000.0) -> None:
+    now = datetime.now(timezone.utc)
+    payload: dict = {
+        "news_blackout_active": news_blackout,
+        "news_reason": "FOMC window" if news_blackout else None,
+        "news_at": (now - timedelta(seconds=news_age_s)).isoformat(),
+        "symbols": {
+            "EURUSD": {
+                "p90_daily_vol": p90_vol,
+                "vol_at": (now - timedelta(seconds=vol_age_s)).isoformat(),
+            },
+        },
+        "accounts": {},
+    }
+    if include_account:
+        acct: dict = {
+            "day_start_equity_usd": day_start,
+            "high_water_mark_usd": hwm,
+            "net_cash_flows_today_usd": 0.0,
+        }
+        if open_positions is not None:
+            acct["open_positions"] = open_positions
+        payload["accounts"][account_id] = acct
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+
+def test_mt5_computes_d1_p90_vol_and_reads_open_positions():
+    class TelemetryMT5:
+        TRADE_ACTION_DEAL = 1
+        ORDER_TYPE_BUY = 0
+        ORDER_TYPE_SELL = 1
+        ORDER_TIME_GTC = 0
+        ORDER_FILLING_FOK = 0
+        TRADE_RETCODE_DONE = 10009
+        ACCOUNT_TRADE_MODE_DEMO = 0
+        TIMEFRAME_D1 = 16408
+
+        def initialize(self, **_kw): return True
+        def shutdown(self): return None
+        def terminal_info(self): return SimpleNamespace(connected=True)
+        def account_info(self): return SimpleNamespace(login=123, trade_mode=0, server="Demo", currency="USD", balance=9_500.0, equity=10_000.0, margin_free=9_800.0)
+        def symbol_select(self, _sym, _flag): return True
+        def symbol_info(self, _sym): return SimpleNamespace(volume_min=0.01, volume_max=10.0, volume_step=0.01, trade_contract_size=100_000.0, filling_mode=1)
+        def symbol_info_tick(self, _sym): return SimpleNamespace(bid=1.0799, ask=1.0801, time=int(datetime.now(timezone.utc).timestamp()))
+        def order_check(self, _req): return SimpleNamespace(retcode=0, comment="ok", margin=10.0)
+
+        def copy_rates_from_pos(self, _sym, _tf, _start, count):
+            base_ts = int(datetime.now(timezone.utc).timestamp())
+            return [{"time": base_ts - (count - i) * 86400, "high": 1.085, "low": 1.075, "close": 1.080} for i in range(count)]
+
+        def positions_get(self):
+            return [SimpleNamespace(symbol="EURUSD", volume=0.01, price_open=1.079, sl=0.0, type=0, magic=731306)]
+
+    cfg = BrokerConnectionConfig(
+        id="b-tel", workspace="w1", alias="MT5 Tel", broker="ic_markets",
+        platform="mt5", environment="demo", server="Demo", credential_secret_ref="TEST_TEL",
+    )
+    adapter = MT5Adapter(cfg, {"LOGIN": "123", "PASSWORD": "pw", "SERVER": "Demo"}, module=TelemetryMT5())
+    snap = adapter.check_connection()
+    assert snap.metadata["equity"] == pytest.approx(10_000.0)
+    assert snap.metadata["marginFree"] == pytest.approx(9_800.0)
+    val = adapter.validate_order(BrokerOrderRequest(client_order_id="tel-01", symbol="EURUSD", side="buy", volume_lots=0.01, stop_loss=1.0770))
+    assert val.metadata["p90DailyVol"] == pytest.approx(0.01 / 1.080, rel=1e-4)
+    assert "quoteAt" in val.metadata and "volAt" in val.metadata
+    assert len(val.metadata["openPositions"]) == 1
+    assert val.metadata["openPositions"][0]["stop_risk_usd"] is None  # SL-less position stays None -> fails closed
+
+
+def test_control_plane_live_always_enforces_kill_switch_required_and_telemetry_approves(client, tmp_path: Path, monkeypatch):
     class LiveFakeAdapter:
         def __init__(self):
             self.submit_calls = 0
@@ -394,7 +462,7 @@ def test_control_plane_5_gate_live_unlock_with_sl_and_risk_checker(client, tmp_p
                 reference_price=1.0801,
                 estimated_notional=request.volume_lots * 108_010.0,
                 notional_currency="USD",
-                metadata={"lotSize": 100_000},
+                metadata={"lotSize": 100_000, "volumeMin": 0.01, "contractSize": 100_000.0},
             )
 
         def submit_market_order(self, request):
@@ -415,8 +483,9 @@ def test_control_plane_5_gate_live_unlock_with_sl_and_risk_checker(client, tmp_p
     fake = LiveFakeAdapter()
     allow_file = tmp_path / "live-trading.allow"
     kill_file = tmp_path / "LIVE_KILL"
+    telemetry_file = tmp_path / "telemetry.json"
 
-    # 1. Fail-closed by default: live is locked until ALL 5 gates pass
+    # 1. Fail-closed by default
     assert client.get("/api/v1/health").json()["liveTrading"] is False
     assert client.get("/api/v1/health").json()["liveRoutingLocked"] is True
     assert client.post("/api/v1/risk/fx/manifests", json={"tier": "live_standard", "environment": "live"}).status_code == 423
@@ -430,44 +499,37 @@ def test_control_plane_5_gate_live_unlock_with_sl_and_risk_checker(client, tmp_p
             "environment": "live",
             "server": "JustMarkets-Live",
             "credentialSecretRef": "TEST_JM_LIVE",
-            "maxOrderVolumeLots": 0.05,
-            "maxOrderNotional": 10_000,
-            "maxDailyOrders": 5,
+            "maxOrderVolumeLots": 1.0,
+            "maxOrderNotional": 100_000,
+            "maxDailyOrders": 10,
         },
     )
     assert created.status_code == 201
     account_id = created.json()["id"]
     monkeypatch.setattr(broker_service, "_adapter", lambda _account, live_authorized=False: fake)
     monkeypatch.setattr(broker_service, "missing_credential_keys", lambda _account: [])
-
-    # Connection check succeeds in read-only mode before unlock
     assert client.post(f"/api/v1/brokers/accounts/{account_id}/check").status_code == 200
-    # Routing stays locked (423) while live flags are off
     assert client.post(f"/api/v1/brokers/accounts/{account_id}/routing", json={"enabled": True}).status_code == 423
 
-    # 2. Enable server-level live gates (shadow risk mode first)
-    live_settings = replace(
+    allow_file.write_text("9839\n", encoding="utf-8")
+
+    # 2. Blank BROKER_LIVE_KILL_FILE MUST fail closed (never skipped!)
+    no_kill_settings = replace(
         settings,
         broker_live_execution_enabled=True,
         broker_live_confirm_phrase="ENABLE_LIVE_TRADING",
         broker_live_allow_file=str(allow_file),
-        broker_live_kill_file=str(kill_file),
+        broker_live_kill_file="",
         fx_live_manifest_signing_enabled=True,
         fx_risk_enforcement_mode="shadow",
+        fx_risk_telemetry_file=str(telemetry_file),
     )
-    monkeypatch.setattr(broker_service, "settings", live_settings)
-    monkeypatch.setattr(fx_risk_service, "settings", live_settings)
-    assert client.get("/api/v1/health").json()["liveTrading"] is True
-    assert client.get("/api/v1/health").json()["liveRoutingLocked"] is False
+    monkeypatch.setattr(broker_service, "settings", no_kill_settings)
+    monkeypatch.setattr(fx_risk_service, "settings", no_kill_settings)
+    assert client.get("/api/v1/health").json()["liveTrading"] is False
+    assert client.get("/api/v1/health").json()["liveRoutingLocked"] is True
 
-    # Still blocked without allow file (423)
-    assert client.post(f"/api/v1/brokers/accounts/{account_id}/routing", json={"enabled": True}).status_code == 423
-    allow_file.write_text("9839\n", encoding="utf-8")
-
-    # Still blocked without pinned live manifest (423)
-    assert client.post(f"/api/v1/brokers/accounts/{account_id}/routing", json={"enabled": True}).status_code == 423
-
-    # Broker allowlist mismatch must NOT authorize justmarkets
+    # Wrong broker allowlist must NOT authorize justmarkets
     wrong_broker = client.post(
         "/api/v1/risk/fx/manifests",
         json={"tier": "live_standard", "environment": "live", "brokerAllowlist": ["ic_markets"], "connectionIds": ["9839"]},
@@ -475,68 +537,112 @@ def test_control_plane_5_gate_live_unlock_with_sl_and_risk_checker(client, tmp_p
     assert wrong_broker.status_code == 201
     assert client.post(f"/api/v1/brokers/accounts/{account_id}/routing", json={"enabled": True}).status_code == 423
 
-    # Issue matching pinned live manifest for justmarkets + account 9839
+    # Non-existent kill file parent directory MUST also fail closed
+    bad_parent_settings = replace(no_kill_settings, broker_live_kill_file=str(tmp_path / "missing_dir" / "LIVE_KILL"))
+    monkeypatch.setattr(broker_service, "settings", bad_parent_settings)
+    monkeypatch.setattr(fx_risk_service, "settings", bad_parent_settings)
+    assert client.post(f"/api/v1/brokers/accounts/{account_id}/routing", json={"enabled": True}).status_code == 423
+
+    # 3. Configure valid kill file path (absent) — NOTE fx_risk_enforcement_mode stays "shadow"
+    #    to prove LIVE STILL ALWAYS ENFORCES fail-closed!
+    live_settings = replace(no_kill_settings, broker_live_kill_file=str(kill_file))
+    monkeypatch.setattr(broker_service, "settings", live_settings)
+    monkeypatch.setattr(fx_risk_service, "settings", live_settings)
+    assert client.get("/api/v1/health").json()["liveTrading"] is True
+    assert client.get("/api/v1/health").json()["liveRoutingLocked"] is False
+
+    # Re-issue matching pinned live manifest with justmarkets AFTER wrong_broker so seq is higher
     live_manifest = client.post(
         "/api/v1/risk/fx/manifests",
         json={"tier": "live_standard", "environment": "live", "brokerAllowlist": ["justmarkets"], "connectionIds": ["9839"]},
     )
     assert live_manifest.status_code == 201
     live_manifest_id = live_manifest.json()["id"]
-
-    # Kill switch file blocks routing even with valid manifest + allow file
-    kill_file.write_text("halt", encoding="utf-8")
-    assert client.post(f"/api/v1/brokers/accounts/{account_id}/routing", json={"enabled": True}).status_code == 423
-    kill_file.unlink()
-
-    # All 5 gates pass -> live routing enabled!
     assert client.post(f"/api/v1/brokers/accounts/{account_id}/routing", json={"enabled": True}).status_code == 200
 
-    # 3. Missing stopLoss is STILL rejected (422) even in live mode
+    # 4. Missing telemetry file blocks live orders even when FX_RISK_ENFORCEMENT_MODE=shadow!
+    missing_tel = client.post(
+        f"/api/v1/brokers/accounts/{account_id}/orders/validate",
+        json={"clientOrderId": "live-notel-01", "symbol": "EURUSD", "side": "buy", "volumeLots": 0.01, "stopLoss": 1.0770},
+    )
+    assert missing_tel.status_code == 201
+    assert missing_tel.json()["status"] == "blocked"
+    assert missing_tel.json()["riskSnapshot"]["fxRiskVerdict"]["enforcementMode"] == "enforce"
+    assert missing_tel.json()["riskSnapshot"]["fxRiskVerdict"]["subCode"] == "ERR_MISSING_REQUIRED_INPUT"
+
+    # 5. Stale news telemetry blocks live orders
+    _write_telemetry(telemetry_file, news_blackout=False, news_age_s=600, open_positions=[])
+    stale_news = client.post(
+        f"/api/v1/brokers/accounts/{account_id}/orders/validate",
+        json={"clientOrderId": "live-stale-news", "symbol": "EURUSD", "side": "buy", "volumeLots": 0.01, "stopLoss": 1.0770},
+    )
+    assert stale_news.status_code == 201
+    assert stale_news.json()["status"] == "blocked"
+    assert stale_news.json()["riskSnapshot"]["fxRiskVerdict"]["subCode"] == "ERR_STALE_MARKET_OR_ACCOUNT_FEED"
+
+    # 6. Active news blackout blocks live orders
+    _write_telemetry(telemetry_file, news_blackout=True, open_positions=[])
+    news_blk = client.post(
+        f"/api/v1/brokers/accounts/{account_id}/orders/validate",
+        json={"clientOrderId": "live-news-blk", "symbol": "EURUSD", "side": "buy", "volumeLots": 0.01, "stopLoss": 1.0770},
+    )
+    assert news_blk.status_code == 201
+    assert news_blk.json()["status"] == "blocked"
+    assert news_blk.json()["riskSnapshot"]["fxRiskVerdict"]["subCode"] == "ERR_NEWS_BLACKOUT_ACTIVE"
+
+    # 7. Missing equity watermarks / open_positions fail closed on live
+    _write_telemetry(telemetry_file, news_blackout=False, include_account=False)
+    no_acct_tel = client.post(
+        f"/api/v1/brokers/accounts/{account_id}/orders/validate",
+        json={"clientOrderId": "live-nowm-01", "symbol": "EURUSD", "side": "buy", "volumeLots": 0.01, "stopLoss": 1.0770},
+    )
+    assert no_acct_tel.status_code == 201
+    assert no_acct_tel.json()["status"] == "blocked"
+    assert no_acct_tel.json()["riskSnapshot"]["fxRiskVerdict"]["subCode"] == "ERR_MISSING_REQUIRED_INPUT"
+
+    # 8. Reviewer's exact attack: 0.5-lot live buy with near-zero stop (0.0001) even with fresh telemetry
+    #    and FX_RISK_ENFORCEMENT_MODE=shadow MUST BE HARD-BLOCKED!
+    _write_telemetry(telemetry_file, news_blackout=False, open_positions=[])
+    big_bad = client.post(
+        f"/api/v1/brokers/accounts/{account_id}/orders/validate",
+        json={"clientOrderId": "live-05lot-bad", "symbol": "EURUSD", "side": "buy", "volumeLots": 0.5, "stopLoss": 0.0001},
+    )
+    assert big_bad.status_code == 201
+    assert big_bad.json()["status"] == "blocked"
+    assert big_bad.json()["riskSnapshot"]["fxRiskVerdict"]["enforcementMode"] == "enforce"
+    assert big_bad.json()["riskSnapshot"]["fxRiskVerdict"]["subCode"] == "ERR_TRADE_RISK_CAP_EXCEEDED"
+    assert fake.submit_calls == 0
+
+    # 9. Valid capped live order WITH fresh telemetry -> APPROVED (ALLOW, enforce) & FILLED!
     no_sl = client.post(
         f"/api/v1/brokers/accounts/{account_id}/orders/validate",
         json={"clientOrderId": "live-no-sl-01", "symbol": "EURUSD", "side": "buy", "volumeLots": 0.01},
     )
     assert no_sl.status_code == 422
 
-    # 4. Validate real SL live order -> evaluate_order_intent runs against the live manifest + real equity ($10k, not balance $9.5k)!
     validated = client.post(
         f"/api/v1/brokers/accounts/{account_id}/orders/validate",
         json={"clientOrderId": "live-ok-01", "symbol": "EURUSD", "side": "buy", "volumeLots": 0.01, "stopLoss": 1.0770},
     )
     assert validated.status_code == 201, validated.text
     order = validated.json()
-    assert order["status"] == "validated"
-    assert order["riskSnapshot"]["stopLoss"] == pytest.approx(1.0770)
-    assert order["riskSnapshot"]["liveManifestId"] == live_manifest_id
+    assert order["status"] == "validated", order["error"]
     verdict = order["riskSnapshot"]["fxRiskVerdict"]
     assert verdict["environment"] == "live"
+    assert verdict["enforcementMode"] == "enforce"
+    assert verdict["decision"] == "ALLOW"
+    assert verdict["wouldBlock"] is False
     assert verdict["manifestId"] == live_manifest_id
     assert verdict["equityUsedUsd"] == pytest.approx(10_000.0)
-    assert verdict["enforcementMode"] == "shadow"
 
-    # Demo confirmation phrase rejected for live order (422)
     assert client.post(f"/api/v1/brokers/orders/{order['id']}/submit", json={"confirmation": "SEND DEMO ORDER"}).status_code == 422
-
-    # Live confirmation phrase submits cleanly under 5-gate authorization
     submitted = client.post(f"/api/v1/brokers/orders/{order['id']}/submit", json={"confirmation": "SEND LIVE ORDER"})
     assert submitted.status_code == 200
     assert submitted.json()["status"] == "filled"
     assert submitted.json()["liveOrderSent"] is True
     assert fake.submit_calls == 1
 
-    # 5. In enforce mode, missing news/vol telemetry blocks the order transparently
-    enforce_settings = replace(live_settings, fx_risk_enforcement_mode="enforce")
-    monkeypatch.setattr(broker_service, "settings", enforce_settings)
-    monkeypatch.setattr(fx_risk_service, "settings", enforce_settings)
-    blocked = client.post(
-        f"/api/v1/brokers/accounts/{account_id}/orders/validate",
-        json={"clientOrderId": "live-enf-01", "symbol": "EURUSD", "side": "buy", "volumeLots": 0.01, "stopLoss": 1.0770},
-    )
-    assert blocked.status_code == 201
-    assert blocked.json()["status"] == "blocked"
-    assert "FX risk policy denied order" in blocked.json()["error"]
-
-    # 6. Raising kill switch immediately locks live order validation again
+    # 10. Raising kill switch immediately halts live order validation (423)
     kill_file.write_text("halt", encoding="utf-8")
     halted = client.post(
         f"/api/v1/brokers/accounts/{account_id}/orders/validate",
@@ -546,5 +652,5 @@ def test_control_plane_5_gate_live_unlock_with_sl_and_risk_checker(client, tmp_p
 
     with SessionLocal() as db:
         risk_events = db.query(AuditEvent).filter(AuditEvent.event_type == "broker.order_risk_evaluated").all()
-        assert len(risk_events) >= 3
+        assert len(risk_events) >= 7
         assert verify_audit_chain(db) is True

@@ -2,8 +2,11 @@
 from __future__ import annotations
 
 import base64
+import json
+import math
 import threading
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
@@ -14,6 +17,7 @@ from sqlalchemy.orm import Session
 
 from abutron_risk_core import (
     AccountRiskState,
+    OpenPositionRisk,
     OrderIntent,
     RiskPolicyManifest,
     RiskPolicyScope,
@@ -37,6 +41,7 @@ from .risk import get_risk_policy
 
 _KEY_LOCK = threading.Lock()
 _DEV_KEYPAIR: tuple[bytes, bytes, str] | None = None
+_MAX_FUTURE_SKEW_SECONDS = 5.0
 
 
 class FxRiskServiceError(RuntimeError):
@@ -46,7 +51,10 @@ class FxRiskServiceError(RuntimeError):
         self.message = message
 
 
-def enforcement_mode() -> str:
+def enforcement_mode(*, environment: str = "demo") -> str:
+    """Live orders ALWAYS enforce fail-closed; ``FX_RISK_ENFORCEMENT_MODE`` applies only to demo."""
+    if environment == "live":
+        return "enforce"
     raw = (settings.fx_risk_enforcement_mode or "shadow").strip().lower()
     return "enforce" if raw == "enforce" else "shadow"
 
@@ -55,6 +63,8 @@ def _control_plane_live_routing_locked() -> bool:
     return not (
         settings.broker_live_execution_enabled
         and settings.broker_live_confirm_phrase == LIVE_CONFIRM_PHRASE
+        and bool(settings.broker_live_allow_file.strip())
+        and bool(settings.broker_live_kill_file.strip())
     )
 
 
@@ -106,6 +116,93 @@ def reset_ephemeral_keypair_for_tests() -> None:
         _DEV_KEYPAIR = None
 
 
+def _parse_iso_utc(raw: Any) -> datetime | None:
+    if isinstance(raw, datetime):
+        return raw.astimezone(timezone.utc) if raw.tzinfo else raw.replace(tzinfo=timezone.utc)
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    text = raw.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def _positive_finite(raw: Any) -> float | None:
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return val if math.isfinite(val) and val > 0 else None
+
+
+def _finite(raw: Any) -> float | None:
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return val if math.isfinite(val) else None
+
+
+def _load_telemetry() -> dict[str, Any]:
+    raw_path = (settings.fx_risk_telemetry_file or "").strip()
+    if not raw_path:
+        return {}
+    path = Path(raw_path)
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _usd_notional_and_stop_risk(
+    *,
+    symbol: str,
+    estimated_notional: float | None,
+    reference_price: float | None,
+    stop_dist: float | None,
+    contract_size: float | None,
+    volume_lots: float,
+    fx_rates: dict[str, Any],
+    now: datetime,
+    max_stale_seconds: float,
+) -> tuple[float | None, float | None]:
+    """Compute USD notional and stop-loss risk without silently treating non-USD quotes as USD."""
+    sym = symbol.upper()
+    if reference_price is None or reference_price <= 0 or stop_dist is None or stop_dist <= 0:
+        return None, None
+    quote_notional = (
+        float(estimated_notional)
+        if estimated_notional is not None and estimated_notional > 0
+        else (volume_lots * contract_size * reference_price if contract_size and contract_size > 0 else None)
+    )
+    if quote_notional is None or quote_notional <= 0:
+        return None, None
+    if sym.endswith("USD"):
+        return quote_notional, quote_notional * (stop_dist / reference_price)
+    if len(sym) == 6 and sym.startswith("USD"):
+        usd_notional = quote_notional / reference_price
+        return usd_notional, usd_notional * (stop_dist / reference_price)
+    # Non-USD cross: require explicit, fresh quote-currency -> USD FX rate in telemetry.
+    if len(sym) == 6:
+        quote_ccy = sym[3:]
+        rate_entry = fx_rates.get(quote_ccy)
+        usd_per_quote = _positive_finite(rate_entry.get("usd_per_unit")) if isinstance(rate_entry, dict) else None
+        rate_at = _parse_iso_utc(rate_entry.get("at")) if isinstance(rate_entry, dict) else None
+        if usd_per_quote is not None and rate_at is not None:
+            age = (now - rate_at).total_seconds()
+            if -_MAX_FUTURE_SKEW_SECONDS <= age <= max_stale_seconds:
+                usd_notional = quote_notional * usd_per_quote
+                return usd_notional, usd_notional * (stop_dist / reference_price)
+    return None, None
+
+
 def get_public_key_info() -> dict:
     _, public_pem, key_id, ephemeral = _signing_keypair()
     return {
@@ -113,7 +210,9 @@ def get_public_key_info() -> dict:
         "keyId": key_id,
         "publicKeyPem": public_pem.decode("ascii"),
         "ephemeral": ephemeral,
-        "enforcementMode": enforcement_mode(),
+        "demoEnforcementMode": enforcement_mode(environment="demo"),
+        "liveEnforcementMode": "enforce",
+        "telemetryFileConfigured": bool((settings.fx_risk_telemetry_file or "").strip()),
         "liveManifestSigningEnabled": settings.fx_live_manifest_signing_enabled,
         "liveRoutingLocked": _control_plane_live_routing_locked(),
     }
@@ -378,6 +477,37 @@ def evaluate_intent(
     }
 
 
+def _deny_result(
+    db: Session,
+    *,
+    actor: str,
+    workspace: str,
+    order_id: str,
+    stage: str,
+    environment: str,
+    mode: str,
+    sub_code: str,
+    reason: str,
+    manifest_id: str | None,
+    now: datetime,
+    evaluated: bool = False,
+) -> dict[str, Any]:
+    result: dict[str, Any] = {
+        "evaluated": evaluated,
+        "stage": stage,
+        "environment": environment,
+        "enforcementMode": mode,
+        "decision": "DENY" if mode == "enforce" else "WOULD_DENY",
+        "wouldBlock": True,
+        "subCode": sub_code,
+        "reason": reason,
+        "manifestId": manifest_id,
+        "evaluatedAt": now.isoformat(),
+    }
+    append_audit(db, "broker.order_risk_evaluated", actor, order_id, result, workspace=workspace)
+    return result
+
+
 def evaluate_broker_order_risk(
     db: Session,
     *,
@@ -404,17 +534,18 @@ def evaluate_broker_order_risk(
     daily_orders_count: int,
     strategies_paused: bool,
     stage: str,
+    validation_metadata: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run ``abutron_risk_core.evaluate_order_intent`` on every broker order validate/submit.
 
-    Selects the active pinned ``live`` manifest for live orders and the latest ``demo`` manifest
-    for demo orders. In ``shadow`` mode (default), records what the checker *would* block into
-    both ``risk_snapshot`` and the SHA-256 audit chain without blocking execution. In ``enforce``
-    mode, any denial (or missing manifest/telemetry) blocks the order.
+    **Live orders always run in ``enforce`` mode (fail-closed)** — ``FX_RISK_ENFORCEMENT_MODE=shadow``
+    applies only to demo orders. Real telemetry is sourced from ``validation_metadata`` (MT5 D1 bars
+    and ``positions_get``) and ``FX_RISK_TELEMETRY_FILE`` (news blackout, volatility fallback, equity
+    watermarks, open positions, and FX conversion rates). Missing or stale required fields deny.
     """
-    mode = enforcement_mode()
-    now = datetime.now(timezone.utc)
     is_live = environment == "live"
+    mode = enforcement_mode(environment=environment)
+    now = datetime.now(timezone.utc)
     if is_live:
         ids = candidate_ids or {account_id}
         latest, detail = _find_matching_live_manifest(db, workspace, ids, broker=broker)
@@ -433,85 +564,203 @@ def evaluate_broker_order_risk(
         missing_reason = "No signed demo FX risk policy manifest issued for workspace"
 
     if latest is None:
-        result: dict[str, Any] = {
-            "evaluated": False,
-            "stage": stage,
-            "environment": environment,
-            "enforcementMode": mode,
-            "decision": "DENY" if mode == "enforce" else "WOULD_DENY",
-            "wouldBlock": True,
-            "subCode": "ERR_MISSING_REQUIRED_INPUT",
-            "reason": missing_reason,
-            "manifestId": None,
-            "evaluatedAt": now.isoformat(),
-        }
-        append_audit(db, "broker.order_risk_evaluated", actor, order_id, result, workspace=workspace)
-        return result
+        return _deny_result(
+            db, actor=actor, workspace=workspace, order_id=order_id, stage=stage,
+            environment=environment, mode=mode, sub_code="ERR_MISSING_REQUIRED_INPUT",
+            reason=missing_reason, manifest_id=None, now=now,
+        )
 
     try:
         _, public_pem, key_id, _ = _signing_keypair()
     except FxRiskServiceError as error:
-        result = {
-            "evaluated": False,
-            "stage": stage,
-            "environment": environment,
-            "enforcementMode": mode,
-            "decision": "DENY" if mode == "enforce" else "WOULD_DENY",
-            "wouldBlock": True,
-            "subCode": "ERR_POLICY_SIGNATURE_INVALID",
-            "reason": error.message,
-            "manifestId": latest.id,
-            "evaluatedAt": now.isoformat(),
-        }
-        append_audit(db, "broker.order_risk_evaluated", actor, order_id, result, workspace=workspace)
-        return result
+        return _deny_result(
+            db, actor=actor, workspace=workspace, order_id=order_id, stage=stage,
+            environment=environment, mode=mode, sub_code="ERR_POLICY_SIGNATURE_INVALID",
+            reason=error.message, manifest_id=latest.id, now=now,
+        )
 
-    raw_equity = account_equity if account_equity is not None and account_equity > 0 else account_balance
-    equity = float(raw_equity) if raw_equity is not None and raw_equity > 0 else 1.0
+    signed = _record_to_signed(latest)
+    max_stale = signed.manifest.volatility_scaling.stale_feed_max_seconds
+    vmeta = validation_metadata if isinstance(validation_metadata, dict) else {}
+    telemetry = _load_telemetry()
+    symbols_tel = telemetry.get("symbols") if isinstance(telemetry.get("symbols"), dict) else {}
+    accounts_tel = telemetry.get("accounts") if isinstance(telemetry.get("accounts"), dict) else {}
+    fx_rates = telemetry.get("fx_rates") if isinstance(telemetry.get("fx_rates"), dict) else {}
+
+    acct_tel: dict[str, Any] = {}
+    for cid in sorted(candidate_ids or {account_id}):
+        if isinstance(accounts_tel.get(cid), dict):
+            acct_tel = accounts_tel[cid]
+            break
+
+    ccy = (account_currency or "USD").strip().upper()
+    raw_equity = _positive_finite(account_equity) or _positive_finite(account_balance)
+    if raw_equity is None:
+        if is_live:
+            return _deny_result(
+                db, actor=actor, workspace=workspace, order_id=order_id, stage=stage,
+                environment=environment, mode=mode, sub_code="ERR_MISSING_REQUIRED_INPUT",
+                reason="Live broker account equity/balance is unavailable", manifest_id=latest.id, now=now,
+            )
+        raw_equity = 1.0
+
+    fx_at: datetime | None = None
+    if ccy == "USD":
+        equity_usd = raw_equity
+    else:
+        fx_entry = fx_rates.get(ccy)
+        usd_per_ccy = _positive_finite(fx_entry.get("usd_per_unit")) if isinstance(fx_entry, dict) else None
+        fx_at = _parse_iso_utc(fx_entry.get("at")) if isinstance(fx_entry, dict) else None
+        if usd_per_ccy is None or fx_at is None:
+            return _deny_result(
+                db, actor=actor, workspace=workspace, order_id=order_id, stage=stage,
+                environment=environment, mode=mode, sub_code="ERR_MISSING_REQUIRED_INPUT",
+                reason=f"Missing FX conversion rate/timestamp for non-USD account currency {ccy}",
+                manifest_id=latest.id, now=now,
+            )
+        equity_usd = raw_equity * usd_per_ccy
+
+    day_start_eq = _positive_finite(acct_tel.get("day_start_equity_usd"))
+    hwm_eq = _positive_finite(acct_tel.get("high_water_mark_usd"))
+    net_flows = _finite(acct_tel.get("net_cash_flows_today_usd")) or 0.0
+    if day_start_eq is None or hwm_eq is None:
+        if is_live:
+            return _deny_result(
+                db, actor=actor, workspace=workspace, order_id=order_id, stage=stage,
+                environment=environment, mode=mode, sub_code="ERR_MISSING_REQUIRED_INPUT",
+                reason="Missing day_start_equity_usd or high_water_mark_usd telemetry for live account",
+                manifest_id=latest.id, now=now,
+            )
+        day_start_eq = equity_usd
+        hwm_eq = equity_usd
+
+    # Open positions: prefer explicit telemetry list, then adapter positions_get() list.
+    raw_positions: list[Any] | None = None
+    if isinstance(acct_tel.get("open_positions"), list):
+        raw_positions = acct_tel["open_positions"]
+    elif isinstance(vmeta.get("openPositions"), list):
+        raw_positions = vmeta["openPositions"]
+    if raw_positions is None and is_live:
+        return _deny_result(
+            db, actor=actor, workspace=workspace, order_id=order_id, stage=stage,
+            environment=environment, mode=mode, sub_code="ERR_MISSING_REQUIRED_INPUT",
+            reason="Missing verified open_positions list from broker adapter or FX_RISK_TELEMETRY_FILE",
+            manifest_id=latest.id, now=now,
+        )
+    open_positions: list[OpenPositionRisk] = []
+    for item in raw_positions or []:
+        if not isinstance(item, dict):
+            return _deny_result(
+                db, actor=actor, workspace=workspace, order_id=order_id, stage=stage,
+                environment=environment, mode=mode, sub_code="ERR_MISSING_REQUIRED_INPUT",
+                reason="Malformed open_positions entry in telemetry", manifest_id=latest.id, now=now,
+            )
+        pos_sym = str(item.get("symbol") or "").upper()
+        pos_notional = _positive_finite(item.get("notional_usd"))
+        pos_vol_lots = _positive_finite(item.get("volume_lots"))
+        if not pos_sym or pos_notional is None or pos_vol_lots is None:
+            return _deny_result(
+                db, actor=actor, workspace=workspace, order_id=order_id, stage=stage,
+                environment=environment, mode=mode, sub_code="ERR_MISSING_REQUIRED_INPUT",
+                reason=f"Open position {pos_sym or '?'} lacks verified symbol/volume/notional_usd",
+                manifest_id=latest.id, now=now,
+            )
+        sym_entry = symbols_tel.get(pos_sym) if isinstance(symbols_tel.get(pos_sym), dict) else {}
+        pos_p90 = _positive_finite(item.get("p90_daily_vol")) or _positive_finite(sym_entry.get("p90_daily_vol"))
+        pos_stop_risk = _finite(item.get("stop_risk_usd"))
+        open_positions.append(
+            OpenPositionRisk(
+                symbol=pos_sym,
+                side="sell" if str(item.get("side", "buy")).lower() == "sell" else "buy",
+                volume_lots=pos_vol_lots,
+                notional_usd=pos_notional,
+                stop_risk_usd=pos_stop_risk if pos_stop_risk is not None and pos_stop_risk >= 0 else None,
+                p90_daily_vol=pos_p90,
+                magic=int(item.get("magic") or 0),
+            )
+        )
+
+    # News blackout status requires an explicit boolean AND fresh news_at timestamp.
+    news_blackout: bool | None = None
+    news_reason: str | None = None
+    raw_news = telemetry.get("news_blackout_active")
+    if isinstance(raw_news, bool):
+        news_at = _parse_iso_utc(telemetry.get("news_at"))
+        if news_at is not None:
+            news_age = (now - news_at).total_seconds()
+            if news_age > max_stale or news_age < -_MAX_FUTURE_SKEW_SECONDS:
+                return _deny_result(
+                    db, actor=actor, workspace=workspace, order_id=order_id, stage=stage,
+                    environment=environment, mode=mode, sub_code="ERR_STALE_MARKET_OR_ACCOUNT_FEED",
+                    reason=f"news_at telemetry is stale or future-dated ({news_age:.1f}s; max {max_stale}s)",
+                    manifest_id=latest.id, now=now,
+                )
+            news_blackout = raw_news
+            news_reason = str(telemetry.get("news_reason")) if telemetry.get("news_reason") else None
+
+    # Volatility: prefer adapter-computed D1 p90_daily_vol, else FX_RISK_TELEMETRY_FILE symbols[SYM].
+    sym_upper = symbol.upper()
+    sym_tel = symbols_tel.get(sym_upper) if isinstance(symbols_tel.get(sym_upper), dict) else {}
+    p90_daily_vol = _positive_finite(vmeta.get("p90DailyVol"))
+    vol_at = _parse_iso_utc(vmeta.get("volAt"))
+    if p90_daily_vol is None or vol_at is None:
+        p90_daily_vol = _positive_finite(sym_tel.get("p90_daily_vol"))
+        vol_at = _parse_iso_utc(sym_tel.get("vol_at"))
+
+    quote_at = _parse_iso_utc(vmeta.get("quoteAt")) or (now if reference_price is not None else None)
     checked_at = snapshot_at.astimezone(timezone.utc) if snapshot_at and snapshot_at.tzinfo else (snapshot_at.replace(tzinfo=timezone.utc) if snapshot_at else now)
     stop_dist = abs(reference_price - stop_loss) if reference_price is not None and reference_price > 0 else None
     spread = (ask - bid) if bid is not None and ask is not None and ask >= bid else None
-    stop_risk_est = (
-        estimated_notional * (stop_dist / reference_price)
-        if estimated_notional is not None and estimated_notional > 0 and reference_price is not None and reference_price > 0 and stop_dist is not None and stop_dist > 0
-        else None
+    notional_usd, stop_risk_usd = _usd_notional_and_stop_risk(
+        symbol=sym_upper,
+        estimated_notional=estimated_notional,
+        reference_price=reference_price,
+        stop_dist=stop_dist,
+        contract_size=_positive_finite(vmeta.get("contractSize")),
+        volume_lots=volume_lots,
+        fx_rates=fx_rates,
+        now=now,
+        max_stale_seconds=max_stale,
     )
 
     state = AccountRiskState(
         connection_id=account_id,
         broker=broker,
         environment="live" if is_live else "demo",
-        account_currency=(account_currency or "USD").strip().upper(),
-        equity_usd=equity,
-        day_start_equity_usd=equity,
-        high_water_mark_usd=equity,
+        account_currency=ccy,
+        account_currency_fx_at=fx_at,
+        equity_usd=equity_usd,
+        day_start_equity_usd=day_start_eq,
+        high_water_mark_usd=hwm_eq,
+        net_cash_flows_today_usd=net_flows,
         snapshot_at=checked_at,
+        open_positions=open_positions,
         daily_orders_count=daily_orders_count,
         kill_switch_active=strategies_paused,
         market_open=True,
-        # Broker adapters do not yet supply news/vol telemetry; pass None so the checker
-        # reports ERR_MISSING_REQUIRED_INPUT transparently in shadow/enforce mode.
-        news_blackout_active=None,
+        news_blackout_active=news_blackout,
+        news_reason=news_reason,
     )
     intent = OrderIntent(
         client_order_id=client_order_id,
         connection_id=account_id,
         broker=broker,
         environment="live" if is_live else "demo",
-        symbol=symbol,
+        symbol=sym_upper,
         side=side,  # type: ignore[arg-type]
         volume_lots=volume_lots,
-        notional_usd=float(estimated_notional) if estimated_notional and estimated_notional > 0 else 1.0,
-        stop_loss_risk_usd=stop_risk_est,
+        volume_min_lots=_positive_finite(vmeta.get("volumeMin")),
+        notional_usd=notional_usd if notional_usd and notional_usd > 0 else 1.0,
+        stop_loss_risk_usd=stop_risk_usd,
         stop_distance=stop_dist,
         spread=spread,
-        p90_daily_vol=None,
-        quote_at=now if reference_price is not None else None,
-        vol_at=None,
+        p90_daily_vol=p90_daily_vol,
+        quote_at=quote_at,
+        vol_at=vol_at,
     )
     allow_live_eval = is_live and not _control_plane_live_routing_locked()
     verdict = evaluate_order_intent(
-        _record_to_signed(latest),
+        signed,
         intent,
         state,
         {key_id: public_pem},
@@ -531,7 +780,7 @@ def evaluate_broker_order_risk(
         "policyVersion": verdict.policy_version,
         "policySeq": verdict.policy_seq,
         "manifestId": latest.id,
-        "equityUsedUsd": equity,
+        "equityUsedUsd": equity_usd,
         "evaluatedAt": now.isoformat(),
     }
     append_audit(db, "broker.order_risk_evaluated", actor, order_id, result, workspace=workspace)
