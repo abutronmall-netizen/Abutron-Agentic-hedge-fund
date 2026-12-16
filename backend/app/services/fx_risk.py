@@ -31,6 +31,7 @@ from abutron_risk_core import (
     tier_volatility_config,
     verify_manifest,
 )
+from abutron_risk_core.instruments import UnknownInstrumentError, normalize_symbol
 
 from ..audit import append_audit
 from ..config import settings
@@ -161,6 +162,23 @@ def _load_telemetry() -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
+def _canon_symbol(symbol: str) -> str:
+    try:
+        return normalize_symbol(symbol)
+    except UnknownInstrumentError:
+        return symbol.strip().upper()
+
+
+def _symbol_telemetry(symbols_tel: dict[str, Any], symbol: str) -> dict[str, Any]:
+    raw_key = symbol.strip().upper()
+    if isinstance(symbols_tel.get(raw_key), dict):
+        return symbols_tel[raw_key]
+    canon_key = _canon_symbol(raw_key)
+    if isinstance(symbols_tel.get(canon_key), dict):
+        return symbols_tel[canon_key]
+    return {}
+
+
 def _usd_notional_and_stop_risk(
     *,
     symbol: str,
@@ -174,7 +192,7 @@ def _usd_notional_and_stop_risk(
     max_stale_seconds: float,
 ) -> tuple[float | None, float | None]:
     """Compute USD notional and stop-loss risk without silently treating non-USD quotes as USD."""
-    sym = symbol.upper()
+    sym = _canon_symbol(symbol)
     if reference_price is None or reference_price <= 0 or stop_dist is None or stop_dist <= 0:
         return None, None
     quote_notional = (
@@ -719,12 +737,34 @@ def evaluate_broker_order_risk(
     if observed_hwm is not None:
         hwm_eq = max(hwm_eq, observed_hwm)
 
-    # Open positions: prefer explicit telemetry list, then adapter positions_get() list.
+    # Broker ground truth (positions_get + orders_get) ALWAYS overrides telemetry; telemetry cannot hide positions.
+    if is_live and vmeta.get("pendingOrdersUnknown"):
+        return _deny_result(
+            db, actor=actor, workspace=workspace, order_id=order_id, stage=stage,
+            environment=environment, mode=mode, sub_code="ERR_MISSING_REQUIRED_INPUT",
+            reason="Broker pending orders lookup returned unavailable; cannot verify aggregate open exposure",
+            manifest_id=latest.id, now=now,
+        )
+    broker_pos: list[Any] | None = vmeta["openPositions"] if isinstance(vmeta.get("openPositions"), list) else None
+    broker_pending: list[Any] = vmeta["pendingOrders"] if isinstance(vmeta.get("pendingOrders"), list) else []
+    tel_pos: list[Any] | None = acct_tel["open_positions"] if isinstance(acct_tel.get("open_positions"), list) else None
+
     raw_positions: list[Any] | None = None
-    if isinstance(acct_tel.get("open_positions"), list):
-        raw_positions = acct_tel["open_positions"]
-    elif isinstance(vmeta.get("openPositions"), list):
-        raw_positions = vmeta["openPositions"]
+    if broker_pos is not None:
+        if tel_pos is not None and len(tel_pos) < len(broker_pos):
+            return _deny_result(
+                db, actor=actor, workspace=workspace, order_id=order_id, stage=stage,
+                environment=environment, mode=mode, sub_code="ERR_ACCOUNT_MISMATCH",
+                reason=f"Telemetry open_positions ({len(tel_pos)}) under-reports broker positions ({len(broker_pos)})",
+                manifest_id=latest.id, now=now,
+            )
+        # Broker ground truth cannot be replaced by telemetry entries.
+        raw_positions = [*broker_pos, *broker_pending]
+    elif tel_pos is not None:
+        raw_positions = [*tel_pos, *broker_pending]
+    elif broker_pending and not is_live:
+        raw_positions = list(broker_pending)
+
     if raw_positions is None and is_live:
         return _deny_result(
             db, actor=actor, workspace=workspace, order_id=order_id, stage=stage,
@@ -750,7 +790,7 @@ def evaluate_broker_order_risk(
                 reason=f"Open position {pos_sym or '?'} lacks verified symbol/volume/notional_usd",
                 manifest_id=latest.id, now=now,
             )
-        sym_entry = symbols_tel.get(pos_sym) if isinstance(symbols_tel.get(pos_sym), dict) else {}
+        sym_entry = _symbol_telemetry(symbols_tel, pos_sym)
         pos_p90 = _positive_finite(item.get("p90_daily_vol")) or _positive_finite(sym_entry.get("p90_daily_vol"))
         pos_stop_risk = _finite(item.get("stop_risk_usd"))
         open_positions.append(
@@ -785,7 +825,7 @@ def evaluate_broker_order_risk(
 
     # Volatility: prefer adapter-computed D1 p90_daily_vol, else FX_RISK_TELEMETRY_FILE symbols[SYM].
     sym_upper = symbol.upper()
-    sym_tel = symbols_tel.get(sym_upper) if isinstance(symbols_tel.get(sym_upper), dict) else {}
+    sym_tel = _symbol_telemetry(symbols_tel, sym_upper)
     p90_daily_vol = _positive_finite(vmeta.get("p90DailyVol"))
     vol_at = _parse_iso_utc(vmeta.get("volAt"))
     if p90_daily_vol is None or vol_at is None:

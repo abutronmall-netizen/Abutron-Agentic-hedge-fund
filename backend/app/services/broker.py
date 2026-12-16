@@ -128,7 +128,7 @@ def _credentials(account: BrokerAccount) -> dict[str, str]:
     missing = missing_credential_keys(account)
     if missing:
         raise BrokerServiceError(422, "credentials_required", f"Missing server-side broker credential settings: {', '.join(missing)}. Configure {account.credential_secret_ref}_* in the broker runtime secret store")
-    keys = set(CREDENTIAL_KEYS[account.platform]) | {"SERVER", "TERMINAL_PATH"}
+    keys = set(CREDENTIAL_KEYS[account.platform]) | {"SERVER", "TERMINAL_PATH", "SERVER_UTC_OFFSET_SECONDS"}
     return {key: os.getenv(f"{account.credential_secret_ref}_{key}", "") for key in keys if os.getenv(f"{account.credential_secret_ref}_{key}")}
 
 

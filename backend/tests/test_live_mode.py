@@ -419,29 +419,36 @@ def test_mt5_computes_d1_p90_vol_and_reads_open_positions():
         def account_info(self): return SimpleNamespace(login=123, trade_mode=0, server="Demo", currency="USD", balance=9_500.0, equity=10_000.0, margin_free=9_800.0)
         def symbol_select(self, _sym, _flag): return True
         def symbol_info(self, _sym): return SimpleNamespace(volume_min=0.01, volume_max=10.0, volume_step=0.01, trade_contract_size=100_000.0, filling_mode=1)
-        def symbol_info_tick(self, _sym): return SimpleNamespace(bid=1.0799, ask=1.0801, time=int(datetime.now(timezone.utc).timestamp()))
         def order_check(self, _req): return SimpleNamespace(retcode=0, comment="ok", margin=10.0)
 
         def copy_rates_from_pos(self, _sym, _tf, _start, count):
-            base_ts = int(datetime.now(timezone.utc).timestamp())
+            base_ts = int(datetime.now(timezone.utc).timestamp()) + 7200
             return [{"time": base_ts - (count - i) * 86400, "high": 1.085, "low": 1.075, "close": 1.080} for i in range(count)]
 
+        def symbol_info_tick(self, _sym): return SimpleNamespace(bid=1.0799, ask=1.0801, time=int(datetime.now(timezone.utc).timestamp()) + 7200)
+
         def positions_get(self):
-            return [SimpleNamespace(symbol="EURUSD", volume=0.01, price_open=1.079, sl=0.0, type=0, magic=731306)]
+            return [SimpleNamespace(symbol="XAUUSD.r", volume=0.01, price_open=2650.0, sl=2630.0, type=0, magic=731306)]
+
+        def orders_get(self):
+            return [SimpleNamespace(symbol="EURUSD.r", volume_current=0.01, volume_initial=0.01, price_open=1.075, sl=1.072, type=2, magic=731306)]
 
     cfg = BrokerConnectionConfig(
         id="b-tel", workspace="w1", alias="MT5 Tel", broker="ic_markets",
         platform="mt5", environment="demo", server="Demo", credential_secret_ref="TEST_TEL",
     )
-    adapter = MT5Adapter(cfg, {"LOGIN": "123", "PASSWORD": "pw", "SERVER": "Demo"}, module=TelemetryMT5())
+    adapter = MT5Adapter(cfg, {"LOGIN": "123", "PASSWORD": "pw", "SERVER": "Demo", "SERVER_UTC_OFFSET_SECONDS": "7200"}, module=TelemetryMT5())
     snap = adapter.check_connection()
     assert snap.metadata["equity"] == pytest.approx(10_000.0)
     assert snap.metadata["marginFree"] == pytest.approx(9_800.0)
     val = adapter.validate_order(BrokerOrderRequest(client_order_id="tel-01", symbol="EURUSD", side="buy", volume_lots=0.01, stop_loss=1.0770))
     assert val.metadata["p90DailyVol"] == pytest.approx(0.01 / 1.080, rel=1e-4)
-    assert "quoteAt" in val.metadata and "volAt" in val.metadata
+    assert val.metadata["quoteTimestampBasis"] == "utc-adjusted"
+    assert abs((datetime.fromisoformat(val.metadata["quoteAt"]) - datetime.now(timezone.utc)).total_seconds()) < 10
     assert len(val.metadata["openPositions"]) == 1
-    assert val.metadata["openPositions"][0]["stop_risk_usd"] is None  # SL-less position stays None -> fails closed
+    assert val.metadata["openPositions"][0]["stop_risk_usd"] == pytest.approx(20.0 * 100_000.0 * 0.01)  # normalized XAUUSD.r!
+    assert len(val.metadata["pendingOrders"]) == 1
+    assert val.metadata["pendingOrders"][0]["kind"] == "pending"
 
 
 def test_control_plane_live_always_enforces_kill_switch_required_and_telemetry_approves(client, tmp_path: Path, monkeypatch):
@@ -451,6 +458,9 @@ def test_control_plane_live_always_enforces_kill_switch_required_and_telemetry_a
             self.equity = 10_000.0
             self.balance = 9_500.0
             self.send_quote_at = True
+            self.open_positions: list[dict] | None = None
+            self.pending_orders: list[dict] | None = None
+            self.pending_unknown = False
 
         def check_connection(self):
             return BrokerAccountSnapshot(
@@ -464,9 +474,15 @@ def test_control_plane_live_always_enforces_kill_switch_required_and_telemetry_a
             )
 
         def validate_order(self, request):
-            meta = {"lotSize": 100_000, "volumeMin": 0.01, "contractSize": 100_000.0}
+            meta: dict = {"lotSize": 100_000, "volumeMin": 0.01, "contractSize": 100_000.0}
             if self.send_quote_at:
                 meta["quoteAt"] = datetime.now(timezone.utc).isoformat()
+            if self.open_positions is not None:
+                meta["openPositions"] = self.open_positions
+            if self.pending_orders is not None:
+                meta["pendingOrders"] = self.pending_orders
+            if self.pending_unknown:
+                meta["pendingOrdersUnknown"] = True
             return BrokerValidation(
                 symbol=request.symbol,
                 bid=1.0799,
@@ -700,6 +716,43 @@ def test_control_plane_live_always_enforces_kill_switch_required_and_telemetry_a
     assert spoof_eq.json()["riskSnapshot"]["fxRiskVerdict"]["subCode"] == "ERR_ACCOUNT_MISMATCH"
     fake.equity = 10_000.0
     fake.balance = 9_500.0
+
+    # 11b. Hidden-positions exploit: telemetry claims [] while broker has 3 open legs -> BLOCKED!
+    _write_telemetry(telemetry_file, news_blackout=False, open_positions=[])
+    pos_sample = {"symbol": "EURUSD.r", "side": "buy", "volume_lots": 0.01, "notional_usd": 1080.0, "stop_risk_usd": 2.0, "p90_daily_vol": 0.008, "magic": 731306}
+    fake.open_positions = [pos_sample, pos_sample, pos_sample]
+    hidden_pos = client.post(
+        f"/api/v1/brokers/accounts/{account_id}/orders/validate",
+        json={"clientOrderId": "live-hidden-pos", "symbol": "EURUSD", "side": "buy", "volumeLots": 0.01, "stopLoss": 1.0770},
+    )
+    assert hidden_pos.status_code == 201
+    assert hidden_pos.json()["status"] == "blocked"
+    assert hidden_pos.json()["riskSnapshot"]["fxRiskVerdict"]["subCode"] == "ERR_ACCOUNT_MISMATCH"
+
+    # Even when telemetry matches or omits open_positions, 2 open + 1 pending = 3 -> 4th blocked!
+    _write_telemetry(telemetry_file, news_blackout=False, open_positions=None)
+    fake.open_positions = [pos_sample, pos_sample]
+    fake.pending_orders = [{**pos_sample, "kind": "pending"}]
+    fourth_leg = client.post(
+        f"/api/v1/brokers/accounts/{account_id}/orders/validate",
+        json={"clientOrderId": "live-4th-pending", "symbol": "EURUSD", "side": "buy", "volumeLots": 0.01, "stopLoss": 1.0770},
+    )
+    assert fourth_leg.status_code == 201
+    assert fourth_leg.json()["status"] == "blocked"
+    assert fourth_leg.json()["riskSnapshot"]["fxRiskVerdict"]["subCode"] == "ERR_MAX_OPEN_POSITIONS_EXCEEDED"
+
+    # Unknown pending orders lookup fails closed
+    fake.pending_orders = None
+    fake.pending_unknown = True
+    pend_unk = client.post(
+        f"/api/v1/brokers/accounts/{account_id}/orders/validate",
+        json={"clientOrderId": "live-pend-unk", "symbol": "EURUSD", "side": "buy", "volumeLots": 0.01, "stopLoss": 1.0770},
+    )
+    assert pend_unk.status_code == 201
+    assert pend_unk.json()["status"] == "blocked"
+    assert pend_unk.json()["riskSnapshot"]["fxRiskVerdict"]["subCode"] == "ERR_MISSING_REQUIRED_INPUT"
+    fake.open_positions = None
+    fake.pending_unknown = False
 
     # 12. Raising kill switch flips /health, /auth/session, /system/config, and halts live validation immediately!
     kill_file.write_text("halt", encoding="utf-8")

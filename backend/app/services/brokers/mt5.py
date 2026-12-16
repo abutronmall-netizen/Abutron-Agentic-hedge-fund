@@ -3,6 +3,8 @@ from __future__ import annotations
 import importlib
 from typing import Any
 
+from abutron_risk_core.instruments import UnknownInstrumentError, normalize_symbol
+
 from .base import (
     BrokerAccountSnapshot,
     BrokerAdapter,
@@ -133,10 +135,18 @@ class MT5Adapter(BrokerAdapter):
             "contractSize": float(info.trade_contract_size),
             "notionalBasis": "lots × contract size × executable reference price; estimate only",
         }
+        server_utc_offset = 0
+        raw_offset = self.credentials.get("SERVER_UTC_OFFSET_SECONDS", "")
+        if raw_offset:
+            try:
+                server_utc_offset = int(raw_offset)
+            except ValueError as error:
+                raise BrokerError("invalid_config", "SERVER_UTC_OFFSET_SECONDS must be an integer number of seconds") from error
         tick_time = getattr(tick, "time", None)
         if isinstance(tick_time, (int, float)) and tick_time > 0:
             from datetime import datetime, timezone
-            metadata["quoteAt"] = datetime.fromtimestamp(float(tick_time), tz=timezone.utc).isoformat()
+            metadata["quoteAt"] = datetime.fromtimestamp(float(tick_time) - server_utc_offset, tz=timezone.utc).isoformat()
+            metadata["quoteTimestampBasis"] = "utc-adjusted" if server_utc_offset else "mt5-tick-time-assume-utc"
         copy_rates = getattr(mt5, "copy_rates_from_pos", None)
         timeframe_d1 = getattr(mt5, "TIMEFRAME_D1", None)
         if callable(copy_rates) and timeframe_d1 is not None:
@@ -156,43 +166,59 @@ class MT5Adapter(BrokerAdapter):
                     p90_idx = min(len(ratios) - 1, int(0.9 * (len(ratios) - 1)))
                     bar_time = rates[-1]["time"]
                     metadata["p90DailyVol"] = float(ratios[p90_idx])
-                    metadata["volBarTime"] = datetime.fromtimestamp(float(bar_time), tz=timezone.utc).isoformat()
+                    metadata["volBarTime"] = datetime.fromtimestamp(float(bar_time) - server_utc_offset, tz=timezone.utc).isoformat()
                     if metadata.get("quoteAt") or metadata.get("volBarTime"):
                         metadata["volAt"] = metadata.get("quoteAt") or metadata["volBarTime"]
+
+        def _parse_exposure(item: Any, *, is_pending: bool) -> dict:
+            raw_sym = str(getattr(item, "symbol", "")).upper()
+            try:
+                canon_sym = normalize_symbol(raw_sym)
+            except UnknownInstrumentError:
+                canon_sym = raw_sym
+            vol = float(getattr(item, "volume_current", None) or getattr(item, "volume", 0) or 0)
+            if is_pending and vol <= 0:
+                vol = float(getattr(item, "volume_initial", 0) or 0)
+            entry = float(getattr(item, "price_open", 0) or 0)
+            sl = float(getattr(item, "sl", 0) or 0)
+            side_code = int(getattr(item, "type", 0))
+            side = "buy" if side_code % 2 == 0 else "sell"
+            item_info = mt5.symbol_info(raw_sym)
+            contract_sz = float(getattr(item_info, "trade_contract_size", 0) or 0) if item_info else 0.0
+            notional_quote = vol * contract_sz * entry if contract_sz > 0 and entry > 0 else None
+            stop_risk_usd = None
+            if sl > 0 and entry > 0 and contract_sz > 0 and canon_sym.endswith("USD"):
+                stop_risk_usd = abs(entry - sl) * contract_sz * vol
+            elif sl > 0 and entry > 0 and contract_sz > 0 and canon_sym.startswith("USD") and len(canon_sym) == 6:
+                stop_risk_usd = (abs(entry - sl) / entry) * contract_sz * vol
+            notional_usd = (
+                notional_quote
+                if canon_sym.endswith("USD")
+                else (vol * contract_sz if canon_sym.startswith("USD") and len(canon_sym) == 6 and contract_sz > 0 else None)
+            )
+            return {
+                "symbol": raw_sym,
+                "side": side,
+                "volume_lots": vol,
+                "notional_usd": notional_usd,
+                "stop_risk_usd": stop_risk_usd,
+                "p90_daily_vol": None,
+                "magic": int(getattr(item, "magic", 0) or 0),
+                "kind": "pending" if is_pending else "position",
+            }
+
         positions_get = getattr(mt5, "positions_get", None)
         if callable(positions_get):
             raw_positions = positions_get()
             if raw_positions is not None:
-                parsed_positions: list[dict] = []
-                for pos in raw_positions:
-                    pos_sym = str(getattr(pos, "symbol", "")).upper()
-                    pos_vol = float(getattr(pos, "volume", 0) or 0)
-                    pos_entry = float(getattr(pos, "price_open", 0) or 0)
-                    pos_sl = float(getattr(pos, "sl", 0) or 0)
-                    pos_side = "buy" if int(getattr(pos, "type", 0)) == 0 else "sell"
-                    pos_info = mt5.symbol_info(pos_sym)
-                    contract_sz = float(getattr(pos_info, "trade_contract_size", 0) or 0) if pos_info else 0.0
-                    pos_notional_quote = pos_vol * contract_sz * pos_entry if contract_sz > 0 and pos_entry > 0 else None
-                    # Compute USD stop risk only when quote currency is USD (otherwise leave None -> fail closed unless telemetry converts).
-                    stop_risk_usd = None
-                    if pos_sl > 0 and pos_entry > 0 and contract_sz > 0 and pos_sym.endswith("USD"):
-                        stop_risk_usd = abs(pos_entry - pos_sl) * contract_sz * pos_vol
-                    elif pos_sl > 0 and pos_entry > 0 and contract_sz > 0 and pos_sym.startswith("USD") and len(pos_sym) == 6:
-                        stop_risk_usd = (abs(pos_entry - pos_sl) / pos_entry) * contract_sz * pos_vol
-                    parsed_positions.append({
-                        "symbol": pos_sym,
-                        "side": pos_side,
-                        "volume_lots": pos_vol,
-                        "notional_usd": (
-                            pos_notional_quote
-                            if pos_sym.endswith("USD")
-                            else (pos_vol * contract_sz if pos_sym.startswith("USD") and len(pos_sym) == 6 and contract_sz > 0 else None)
-                        ),
-                        "stop_risk_usd": stop_risk_usd,
-                        "p90_daily_vol": None,
-                        "magic": int(getattr(pos, "magic", 0) or 0),
-                    })
-                metadata["openPositions"] = parsed_positions
+                metadata["openPositions"] = [_parse_exposure(pos, is_pending=False) for pos in raw_positions]
+        orders_get = getattr(mt5, "orders_get", None)
+        if callable(orders_get):
+            raw_pending = orders_get()
+            if raw_pending is None:
+                metadata["pendingOrdersUnknown"] = True
+            else:
+                metadata["pendingOrders"] = [_parse_exposure(ord_item, is_pending=True) for ord_item in raw_pending]
         validation = BrokerValidation(
             symbol=symbol, bid=bid, ask=ask, reference_price=reference,
             estimated_notional=notional, notional_currency=str(getattr(account, "currency", "")),
