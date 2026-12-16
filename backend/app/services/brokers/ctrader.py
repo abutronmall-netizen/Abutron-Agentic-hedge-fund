@@ -262,7 +262,7 @@ class OfficialCTraderTransport:
         return None
 
     def submit_market_order(self, request: BrokerOrderRequest) -> BrokerExecutionResult:
-        assert_live_routing_locked(self.config.environment)
+        assert_live_routing_locked(self.config.environment, allow_live_override=self.config.live_execution_authorized)
         symbol = self.broker_symbol(request.symbol)
 
         async def operation(client, Protobuf, messages, account_id):
@@ -312,11 +312,11 @@ class CTraderAdapter(BrokerAdapter):
         return snapshot
 
     def validate_order(self, request: BrokerOrderRequest) -> BrokerValidation:
-        assert_live_routing_locked(self.config.environment)
+        assert_live_routing_locked(self.config.environment, allow_live_override=self.config.live_execution_authorized)
         return self._client().validate_order(request)
 
     def submit_market_order(self, request: BrokerOrderRequest) -> BrokerExecutionResult:
-        assert_live_routing_locked(self.config.environment)
+        assert_live_routing_locked(self.config.environment, allow_live_override=self.config.live_execution_authorized)
         return self._client().submit_market_order(request)
 
     def reconcile_order(self, request: BrokerOrderRequest) -> BrokerExecutionResult:

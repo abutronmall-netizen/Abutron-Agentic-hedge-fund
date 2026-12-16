@@ -174,6 +174,34 @@ class RiskPolicy(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
 
 
+class RiskPolicyManifestRecord(Base):
+    __tablename__ = "risk_policy_manifests"
+    __table_args__ = (UniqueConstraint("workspace", "tier", "policy_seq", name="uq_fx_manifest_workspace_tier_seq"),)
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    workspace: Mapped[str] = mapped_column(String(80), index=True)
+    tier: Mapped[str] = mapped_column(String(24), index=True)
+    environment: Mapped[str] = mapped_column(String(10), default="demo")
+    policy_version: Mapped[str] = mapped_column(String(80))
+    policy_seq: Mapped[int] = mapped_column(Integer)
+    key_id: Mapped[str] = mapped_column(String(80))
+    payload_sha256: Mapped[str] = mapped_column(String(64), unique=True)
+    manifest_json: Mapped[dict] = mapped_column(JSON)
+    signature_b64: Mapped[str] = mapped_column(String(256))
+    issued_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    created_by: Mapped[str] = mapped_column(String(120))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+def _reject_manifest_mutation(_mapper, _connection, _target) -> None:
+    raise PermissionError("Signed risk policy manifests are immutable")
+
+
+event.listen(RiskPolicyManifestRecord, "before_update", _reject_manifest_mutation)
+event.listen(RiskPolicyManifestRecord, "before_delete", _reject_manifest_mutation)
+
+
 class PaperOrder(Base):
     __tablename__ = "paper_orders"
 

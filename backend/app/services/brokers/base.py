@@ -5,7 +5,8 @@ from dataclasses import dataclass, field
 from typing import Literal
 
 LIVE_ROUTING_LOCKED = True
-LIVE_LOCK_REASON = "Real-money routing is hard-locked in this release; broker-demo validation is required before any separate live unlock review"
+LIVE_CONFIRM_PHRASE = "ENABLE_LIVE_TRADING"
+LIVE_LOCK_REASON = "Real-money routing is hard-locked by default until all 5 live unlock gates pass (flag, confirmation phrase, allow file, clear kill switch, and pinned signed live manifest)"
 
 
 @dataclass(frozen=True)
@@ -19,6 +20,7 @@ class BrokerConnectionConfig:
     server: str
     credential_secret_ref: str
     symbol_map: dict[str, str] = field(default_factory=dict)
+    live_execution_authorized: bool = False
 
 
 @dataclass(frozen=True)
@@ -70,9 +72,9 @@ class BrokerError(RuntimeError):
         self.outcome_unknown = outcome_unknown
 
 
-def assert_live_routing_locked(environment: str) -> None:
-    """A code-level guard, intentionally without an environment-variable override."""
-    if LIVE_ROUTING_LOCKED and environment == "live":
+def assert_live_routing_locked(environment: str, *, allow_live_override: bool = False) -> None:
+    """Fail-closed live guard; adapters only receive ``allow_live_override=True`` after all control-plane gates pass."""
+    if LIVE_ROUTING_LOCKED and environment == "live" and not allow_live_override:
         raise BrokerError("live_locked", LIVE_LOCK_REASON)
 
 

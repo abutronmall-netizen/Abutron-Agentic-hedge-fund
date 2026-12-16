@@ -7,6 +7,7 @@ import os
 import platform
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from uuid import uuid4
 
 from sqlalchemy import or_
@@ -17,7 +18,7 @@ from ..config import settings
 from ..models import BrokerAccount, BrokerOrder, RiskPolicy
 from ..schemas import BrokerAccountInput, BrokerOrderValidate
 from .brokers import BrokerConnectionConfig, create_broker_adapter
-from .brokers.base import LIVE_LOCK_REASON, LIVE_ROUTING_LOCKED, BrokerError, BrokerOrderRequest, assert_live_routing_locked
+from .brokers.base import LIVE_CONFIRM_PHRASE, LIVE_LOCK_REASON, BrokerError, BrokerOrderRequest
 from .notifications import notify
 
 TERMINAL_ORDER_STATUSES = {"filled", "rejected", "cancelled", "failed", "blocked", "validation_failed"}
@@ -36,12 +37,68 @@ def _aware(value: datetime) -> datetime:
     return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
 
 
-def _account_config(account: BrokerAccount) -> BrokerConnectionConfig:
+def _account_config(account: BrokerAccount, *, live_authorized: bool = False) -> BrokerConnectionConfig:
     return BrokerConnectionConfig(
         id=account.id, workspace=account.workspace, alias=account.alias, broker=account.broker,
         platform=account.platform, environment=account.environment, server=account.server,
         credential_secret_ref=account.credential_secret_ref, symbol_map=dict(account.symbol_map or {}),
+        live_execution_authorized=live_authorized,
     )
+
+
+def server_live_routing_configured() -> bool:
+    return bool(
+        settings.broker_live_execution_enabled
+        and settings.broker_live_confirm_phrase == LIVE_CONFIRM_PHRASE
+    )
+
+
+def _live_allow_file_contains(candidate_ids: set[str]) -> bool:
+    raw_path = settings.broker_live_allow_file.strip()
+    if not raw_path or not candidate_ids:
+        return False
+    path = Path(raw_path)
+    if not path.is_file():
+        return False
+    try:
+        entries = {
+            line.split("#", 1)[0].strip()
+            for line in path.read_text(encoding="utf-8", errors="replace").splitlines()
+        }
+    except OSError:
+        return False
+    entries.discard("")
+    return bool(entries & candidate_ids)
+
+
+def _live_account_ids(account: BrokerAccount) -> set[str]:
+    ids = {account.id}
+    snap = account.last_snapshot or {}
+    if isinstance(snap, dict) and snap.get("account_id"):
+        ids.add(str(snap["account_id"]).strip())
+    return {item for item in ids if item}
+
+
+def _live_account_gate(db: Session, account: BrokerAccount) -> tuple[bool, str]:
+    if not settings.broker_live_execution_enabled:
+        return False, "Server-level BROKER_LIVE_EXECUTION_ENABLED is off"
+    if settings.broker_live_confirm_phrase != LIVE_CONFIRM_PHRASE:
+        return False, f"BROKER_LIVE_CONFIRM_PHRASE must equal {LIVE_CONFIRM_PHRASE!r}"
+    kill_path = settings.broker_live_kill_file.strip()
+    if kill_path and Path(kill_path).exists():
+        return False, f"Live kill-switch file present: {Path(kill_path).name}"
+    risk = db.get(RiskPolicy, account.workspace)
+    if risk and risk.strategies_paused:
+        return False, "Emergency halt is active; live routing is halted"
+    candidate_ids = _live_account_ids(account)
+    if not _live_allow_file_contains(candidate_ids):
+        return False, "BROKER_LIVE_ALLOW_FILE is missing or does not contain this account's ID"
+    from .fx_risk import verify_active_live_manifest
+
+    ok_manifest, detail = verify_active_live_manifest(db, account.workspace, candidate_ids)
+    if not ok_manifest:
+        return False, detail
+    return True, detail
 
 
 def missing_credential_keys(account: BrokerAccount) -> list[str]:
@@ -59,8 +116,8 @@ def _credentials(account: BrokerAccount) -> dict[str, str]:
     return {key: os.getenv(f"{account.credential_secret_ref}_{key}", "") for key in keys if os.getenv(f"{account.credential_secret_ref}_{key}")}
 
 
-def _adapter(account: BrokerAccount):
-    return create_broker_adapter(_account_config(account), _credentials(account))
+def _adapter(account: BrokerAccount, *, live_authorized: bool = False):
+    return create_broker_adapter(_account_config(account, live_authorized=live_authorized), _credentials(account))
 
 
 def _fresh_connection(account: BrokerAccount) -> bool:
@@ -74,12 +131,17 @@ def _fresh_connection(account: BrokerAccount) -> bool:
 def broker_capabilities() -> dict:
     mt5_dependency = importlib.util.find_spec("MetaTrader5") is not None
     ctrader_dependency = importlib.util.find_spec("ctrader_open_api") is not None
+    live_configured = server_live_routing_configured()
     return {
-        "liveRoutingLocked": LIVE_ROUTING_LOCKED,
-        "liveLockReason": LIVE_LOCK_REASON,
+        "liveRoutingLocked": not live_configured,
+        "liveExecutionEnabled": settings.broker_live_execution_enabled,
+        "liveConfirmConfigured": settings.broker_live_confirm_phrase == LIVE_CONFIRM_PHRASE,
+        "liveAllowFileConfigured": bool(settings.broker_live_allow_file.strip()),
+        "liveManifestSigningEnabled": settings.fx_live_manifest_signing_enabled,
+        "liveLockReason": LIVE_LOCK_REASON if not live_configured else "All live gates (allow file, kill switch, and pinned signed live manifest) are enforced per account and per order",
         "demoExecutionEnabled": settings.broker_demo_execution_enabled,
         "autonomousBrokerRouting": False,
-        "submissionWorkflow": "persisted-intent → connection/risk validation → admin demo confirmation → single submission → reconciliation",
+        "submissionWorkflow": "persisted-intent → connection/risk validation → explicit admin demo/live confirmation → single submission → reconciliation",
         "platforms": {
             "mt5": {"dependencyInstalled": mt5_dependency, "runtimeReady": platform.system() == "Windows" and mt5_dependency, "runtimeRequirement": "Official MetaTrader 5 terminal and Python package on Windows", "demoHost": "broker-terminal-account", "liveHost": "broker-terminal-account"},
             "ctrader": {"dependencyInstalled": ctrader_dependency, "runtimeReady": ctrader_dependency, "runtimeRequirement": "cTrader Open API application credentials and outbound TLS access", "demoHost": "demo.ctraderapi.com:5035", "liveHost": "live.ctraderapi.com:5035"},
@@ -88,17 +150,22 @@ def broker_capabilities() -> dict:
 
 
 def serialize_broker_account(account: BrokerAccount) -> dict:
+    live_configured = server_live_routing_configured()
+    env_routing_ok = (
+        (settings.broker_demo_execution_enabled and account.environment == "demo")
+        or (live_configured and account.environment == "live")
+    )
     return {
         "id": account.id, "workspace": account.workspace, "alias": account.alias, "broker": account.broker,
         "platform": account.platform, "environment": account.environment, "server": account.server,
         "credentialSecretRef": account.credential_secret_ref, "missingCredentialKeys": missing_credential_keys(account),
         "symbolMap": account.symbol_map, "maxOrderVolumeLots": account.max_order_volume_lots,
         "maxOrderNotional": account.max_order_notional, "maxDailyOrders": account.max_daily_orders,
-        "routingEnabled": account.routing_enabled and settings.broker_demo_execution_enabled and account.environment == "demo" and not LIVE_ROUTING_LOCKED,
+        "routingEnabled": account.routing_enabled and env_routing_ok,
         "configuredRoutingFlag": account.routing_enabled, "status": account.status, "connected": _fresh_connection(account),
         "lastError": account.last_error, "lastSnapshot": account.last_snapshot, "lastCheckedAt": account.last_checked_at,
         "version": account.version, "updatedBy": account.updated_by, "updatedAt": account.updated_at,
-        "liveRoutingLocked": LIVE_ROUTING_LOCKED, "autonomousRouting": False,
+        "liveRoutingLocked": not live_configured, "autonomousRouting": False,
     }
 
 
@@ -184,7 +251,9 @@ def check_broker_connection(db: Session, account: BrokerAccount, actor: str) -> 
         if isinstance(error, BrokerServiceError):
             raise
         raise BrokerServiceError(422, code, message) from error
-    account.status = "connected_live_read_only" if account.environment == "live" else "connected"
+    account.status = (
+        "connected" if (account.environment == "demo" or server_live_routing_configured()) else "connected_live_read_only"
+    )
     account.last_snapshot = asdict(snapshot)
     account.last_error = None
     account.last_checked_at = datetime.now(timezone.utc)
@@ -195,19 +264,21 @@ def check_broker_connection(db: Session, account: BrokerAccount, actor: str) -> 
 
 def set_broker_routing(db: Session, account: BrokerAccount, enabled: bool, actor: str) -> BrokerAccount:
     if enabled:
-        assert_live_routing_locked(account.environment)
-        if not settings.broker_demo_execution_enabled:
-            raise BrokerServiceError(409, "demo_execution_disabled", "Server-level BROKER_DEMO_EXECUTION_ENABLED is off")
-        if account.environment != "demo":
-            raise BrokerServiceError(423, "demo_required", "Only broker-demo accounts can enable external routing")
+        if account.environment == "live":
+            live_ok, reason = _live_account_gate(db, account)
+            if not live_ok:
+                raise BrokerServiceError(423, "live_locked", reason)
+        else:
+            if not settings.broker_demo_execution_enabled:
+                raise BrokerServiceError(409, "demo_execution_disabled", "Server-level BROKER_DEMO_EXECUTION_ENABLED is off")
         if not _fresh_connection(account):
-            raise BrokerServiceError(409, "fresh_connection_required", "Run a successful connection check before enabling demo routing")
+            raise BrokerServiceError(409, "fresh_connection_required", "Run a successful connection check before enabling routing")
         risk = db.get(RiskPolicy, account.workspace)
         if risk and risk.strategies_paused:
-            raise BrokerServiceError(409, "emergency_halt", "Emergency halt is active; broker-demo routing cannot be enabled")
+            raise BrokerServiceError(409, "emergency_halt", "Emergency halt is active; broker routing cannot be enabled")
     account.routing_enabled = enabled
     account.updated_by = actor
-    append_audit(db, "broker.routing_enabled" if enabled else "broker.routing_disabled", actor, account.id, {"environment": account.environment, "live_routing_locked": True}, workspace=account.workspace)
+    append_audit(db, "broker.routing_enabled" if enabled else "broker.routing_disabled", actor, account.id, {"environment": account.environment, "live_routing_locked": not server_live_routing_configured()}, workspace=account.workspace)
     db.commit()
     return account
 
@@ -240,7 +311,7 @@ def _risk_snapshot(db: Session, account: BrokerAccount, request: BrokerOrderRequ
         "environment": account.environment, "maxOrderVolumeLots": account.max_order_volume_lots,
         "maxOrderNotional": account.max_order_notional, "maxDailyOrders": account.max_daily_orders,
         "dailySubmissionAttempts": _daily_attempts(db, account), "emergencyHalt": bool(risk and risk.strategies_paused),
-        "liveRoutingLocked": True, "clientOrderId": request.client_order_id,
+        "liveRoutingLocked": not server_live_routing_configured(), "clientOrderId": request.client_order_id,
     }
 
 
@@ -269,9 +340,12 @@ def _block_order(db: Session, order: BrokerOrder, reason: str, actor: str) -> Br
 
 
 def validate_broker_order(db: Session, account: BrokerAccount, payload: BrokerOrderValidate, actor: str) -> BrokerOrder:
-    assert_live_routing_locked(account.environment)
-    if account.environment != "demo":
-        raise BrokerServiceError(423, "demo_required", "Order validation in this phase is restricted to broker-demo accounts")
+    live_authorized = False
+    if account.environment == "live":
+        live_ok, reason = _live_account_gate(db, account)
+        if not live_ok:
+            raise BrokerServiceError(423, "live_locked", reason)
+        live_authorized = True
     request_hash = _request_hash(account, payload)
     existing = db.query(BrokerOrder).filter(BrokerOrder.workspace == account.workspace, BrokerOrder.client_order_id == payload.client_order_id).first()
     if existing:
@@ -289,7 +363,8 @@ def validate_broker_order(db: Session, account: BrokerAccount, payload: BrokerOr
     if risk and risk.strategies_paused:
         return _block_order(db, order, "Emergency halt is active", actor)
     try:
-        validation = _adapter(account).validate_order(_payload_request(payload))
+        adapter = _adapter(account, live_authorized=True) if live_authorized else _adapter(account)
+        validation = adapter.validate_order(_payload_request(payload))
     except BrokerError as error:
         order.status = "validation_failed"
         order.error = error.message
@@ -312,18 +387,27 @@ def validate_broker_order(db: Session, account: BrokerAccount, payload: BrokerOr
     return order
 
 
-def submit_broker_order(db: Session, order: BrokerOrder, actor: str) -> BrokerOrder:
+def submit_broker_order(db: Session, order: BrokerOrder, actor: str, *, confirmation: str = "") -> BrokerOrder:
+    expected_confirmation = "SEND LIVE ORDER" if order.environment == "live" else "SEND DEMO ORDER"
+    if confirmation != expected_confirmation:
+        raise BrokerServiceError(422, "confirmation_mismatch", f"Confirmation must be {expected_confirmation!r} for {order.environment} orders")
     if order.status in {"accepted", "filled", "partially_filled", "rejected", "cancelled"}:
         return order
     if order.status in {"unknown", "submitting"}:
         raise BrokerServiceError(409, "reconciliation_required", "This order is submitting or has an unknown outcome; reconcile it instead of retrying")
     if order.status != "validated":
-        raise BrokerServiceError(409, "validated_intent_required", "Only an unchanged validated broker-demo intent can be submitted")
+        raise BrokerServiceError(409, "validated_intent_required", "Only an unchanged validated broker order intent can be submitted")
     account = get_broker_account(db, order.account_id, order.workspace)
-    assert_live_routing_locked(account.environment)
-    if account.environment != "demo" or order.environment != "demo":
-        raise BrokerServiceError(423, "demo_required", "External submission is restricted to broker-demo orders")
-    if not settings.broker_demo_execution_enabled or not account.routing_enabled:
+    if account.environment != order.environment:
+        raise BrokerServiceError(409, "environment_mismatch", "Order environment does not match broker account environment")
+    is_live = account.environment == "live"
+    if is_live:
+        live_ok, reason = _live_account_gate(db, account)
+        if not live_ok:
+            raise BrokerServiceError(423, "live_locked", reason)
+        if not account.routing_enabled:
+            raise BrokerServiceError(409, "routing_disabled", "Account routing must be enabled before submitting live orders")
+    elif not settings.broker_demo_execution_enabled or not account.routing_enabled:
         raise BrokerServiceError(409, "routing_disabled", "Server-level demo execution and account routing must both be enabled")
     if account.version != order.account_version:
         return _block_order(db, order, "Broker account configuration changed after validation", actor)
@@ -347,9 +431,10 @@ def submit_broker_order(db: Session, order: BrokerOrder, actor: str) -> BrokerOr
         raise BrokerServiceError(409, "reconciliation_required" if order.status in {"unknown", "submitting"} else "validated_intent_required", "Order state changed before submission; refresh and reconcile if necessary")
     if _daily_attempts(db, account) > account.max_daily_orders:
         return _block_order(db, order, "Daily broker submission-attempt limit reached by a concurrent order", actor)
-    append_audit(db, "broker.order_submission_checks", actor, order.id, {"client_order_id": order.client_order_id, "external_order_sent": False}, workspace=order.workspace)
+    append_audit(db, "broker.order_submission_checks", actor, order.id, {"client_order_id": order.client_order_id, "environment": account.environment, "external_order_sent": False}, workspace=order.workspace)
+    adapter = _adapter(account, live_authorized=True) if is_live else _adapter(account)
     try:
-        validation = _adapter(account).validate_order(_order_request(order))
+        validation = adapter.validate_order(_order_request(order))
     except (BrokerError, BrokerServiceError) as error:
         order.status = "failed"
         order.error = error.message
@@ -365,10 +450,10 @@ def submit_broker_order(db: Session, order: BrokerOrder, actor: str) -> BrokerOr
         return _block_order(db, order, "Pre-send price/notional validation no longer satisfies account limits", actor)
     order.submission_attempted = True
     order.submitted_at = datetime.now(timezone.utc)
-    append_audit(db, "broker.order_submission_started", actor, order.id, {"client_order_id": order.client_order_id, "environment": "demo"}, workspace=order.workspace)
+    append_audit(db, "broker.order_submission_started", actor, order.id, {"client_order_id": order.client_order_id, "environment": account.environment}, workspace=order.workspace)
     db.commit()
     try:
-        result = _adapter(account).submit_market_order(_order_request(order))
+        result = adapter.submit_market_order(_order_request(order))
     except (BrokerError, BrokerServiceError) as error:
         outcome_unknown = getattr(error, "outcome_unknown", False)
         order.status = "unknown" if outcome_unknown else "failed"
@@ -381,7 +466,7 @@ def submit_broker_order(db: Session, order: BrokerOrder, actor: str) -> BrokerOr
         return order
     order.status = result.status
     order.external_order_sent = True
-    order.live_order_sent = False
+    order.live_order_sent = is_live
     order.broker_order_id = result.broker_order_id
     order.broker_deal_id = result.broker_deal_id
     order.execution_price = result.execution_price
@@ -391,8 +476,10 @@ def submit_broker_order(db: Session, order: BrokerOrder, actor: str) -> BrokerOr
     order.result_metadata = result.metadata
     order.error = result.message if result.status in {"rejected", "unknown"} else None
     order.completed_at = datetime.now(timezone.utc) if result.status in {"filled", "rejected", "cancelled"} else None
-    append_audit(db, f"broker.order_{result.status}", actor, order.id, {"client_order_id": order.client_order_id, "broker_order_id": result.broker_order_id, "status": result.status, "external_order_sent": True, "live_order_sent": False}, workspace=order.workspace)
-    notify(db, order.workspace, f"broker.order_{result.status}", f"Broker demo order {result.status.replace('_', ' ')}", f"{order.symbol} {order.side} {order.volume_lots} lots on {account.alias}. Live routing remains locked.", order.id, {"clientOrderId": order.client_order_id, "brokerOrderId": result.broker_order_id})
+    append_audit(db, f"broker.order_{result.status}", actor, order.id, {"client_order_id": order.client_order_id, "broker_order_id": result.broker_order_id, "status": result.status, "environment": account.environment, "external_order_sent": True, "live_order_sent": is_live}, workspace=order.workspace)
+    env_label = "LIVE" if is_live else "demo"
+    lock_note = "Live order submitted under signed manifest & allow file." if is_live else "Live routing remains locked."
+    notify(db, order.workspace, f"broker.order_{result.status}", f"Broker {env_label} order {result.status.replace('_', ' ')}", f"{order.symbol} {order.side} {order.volume_lots} lots on {account.alias}. {lock_note}", order.id, {"clientOrderId": order.client_order_id, "brokerOrderId": result.broker_order_id, "liveOrderSent": is_live})
     db.commit()
     return order
 
