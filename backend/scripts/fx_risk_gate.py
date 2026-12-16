@@ -352,6 +352,11 @@ def evaluate_snapshot_gate(
         max_notional_x_p90_vol_pct=signed_manifest.manifest.volatility_scaling.max_notional_x_p90_vol_pct,
     )
     if not sizing.allowed:
+        req_eq = (
+            round(sizing.buffered_order_risk_usd / (limits.max_risk_per_trade_pct / 100.0), 2)
+            if sizing.buffered_order_risk_usd > 0 and limits.max_risk_per_trade_pct > 0
+            else None
+        )
         return {
             **_deny_payload(
                 sizing.sub_code or SafetyLimitSubCode.ERR_INVALID_ORDER_INTENT,
@@ -360,6 +365,7 @@ def evaluate_snapshot_gate(
                 environment=effective_env,
                 live_routing_locked=live_locked,
             ),
+            "required_equity_usd_for_min_lot": req_eq,
             "sizing": sizing.model_dump(mode="json"),
         }
 
@@ -439,6 +445,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--allow-live", action="store_true", help="Explicitly unlock live evaluation (still requires live manifest + allow file + no kill file)")
     parser.add_argument("--live-allow-file", type=Path, default=None, help="Per-broker .allow file containing approved live connection_ids")
     parser.add_argument("--kill-file", type=Path, action="append", default=[], help="Additional kill-switch file path(s) to check")
+    parser.add_argument(
+        "--mode",
+        choices=("enforce", "shadow"),
+        default="enforce",
+        help="'enforce' exits 2 on DENY; 'shadow' logs WOULD_ALLOW/WOULD_DENY and exits 0 without blocking",
+    )
     args = parser.parse_args(argv)
 
     signed = SignedRiskPolicyManifest.model_validate_json(args.manifest.read_text(encoding="utf-8"))
@@ -455,7 +467,15 @@ def main(argv: list[str] | None = None) -> int:
         live_allow_file=args.live_allow_file,
         kill_files=args.kill_file,
     )
+    would_block = not result["allowed"]
+    result["mode"] = args.mode
+    result["enforced"] = args.mode == "enforce"
+    result["would_block"] = would_block
+    if args.mode == "shadow":
+        result["decision"] = "WOULD_DENY" if would_block else "WOULD_ALLOW"
     print(json.dumps(result, indent=2, sort_keys=True))
+    if args.mode == "shadow":
+        return 0
     return 0 if result["allowed"] else 2
 
 

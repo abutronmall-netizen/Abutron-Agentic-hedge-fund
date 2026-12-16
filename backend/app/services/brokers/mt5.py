@@ -12,6 +12,7 @@ from .base import (
     BrokerValidation,
     assert_live_routing_locked,
     redact_secrets,
+    require_stop_loss,
 )
 
 
@@ -102,12 +103,14 @@ class MT5Adapter(BrokerAdapter):
         reference = ask if request.side == "buy" else bid
         if reference <= 0:
             raise BrokerError("price_unavailable", "MT5 returned a non-positive executable reference price")
+        stop_loss = require_stop_loss(request.side, reference, request.stop_loss)
         order_request = {
             "action": mt5.TRADE_ACTION_DEAL,
             "symbol": symbol,
             "volume": float(request.volume_lots),
             "type": order_type,
             "price": reference,
+            "sl": stop_loss,
             "deviation": 10,
             "magic": 260_420_001,
             "comment": request.client_order_id,
@@ -124,7 +127,7 @@ class MT5Adapter(BrokerAdapter):
         return order_request, validation
 
     def validate_order(self, request: BrokerOrderRequest) -> BrokerValidation:
-        assert_live_routing_locked(self.config.environment, allow_live_override=self.config.live_execution_authorized)
+        assert_live_routing_locked(self.config.environment)
         mt5, _account = self._initialize()
         try:
             order_request, validation = self._prepare(mt5, request)
@@ -180,7 +183,7 @@ class MT5Adapter(BrokerAdapter):
         )
 
     def submit_market_order(self, request: BrokerOrderRequest) -> BrokerExecutionResult:
-        assert_live_routing_locked(self.config.environment, allow_live_override=self.config.live_execution_authorized)
+        assert_live_routing_locked(self.config.environment)
         mt5, _account = self._initialize()
         send_started = False
         try:

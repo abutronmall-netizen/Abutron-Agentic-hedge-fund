@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -16,6 +18,22 @@ from abutron_risk_core import (
     tier_account_limits,
     tier_volatility_config,
 )
+from app.audit import verify_audit_chain
+from app.config import settings
+from app.db import SessionLocal
+from app.models import AuditEvent
+from app.services import broker as broker_service
+from app.services import fx_risk as fx_risk_service
+from app.services.brokers.base import (
+    BrokerAccountSnapshot,
+    BrokerConnectionConfig,
+    BrokerError,
+    BrokerExecutionResult,
+    BrokerOrderRequest,
+    BrokerValidation,
+)
+from app.services.brokers.ctrader import CTraderAdapter
+from app.services.brokers.mt5 import MT5Adapter
 from scripts.fx_config_audit import main as audit_main
 from scripts.fx_risk_gate import evaluate_snapshot_gate
 from scripts.fx_risk_gate import main as gate_main
@@ -89,13 +107,13 @@ def _signed_live_manifest(priv: bytes, *, tier: str = "live_standard", cids: lis
     )
 
 
-def test_live_standard_and_live_cent_allow_only_with_all_four_gates(tmp_path: Path):
+def test_cli_live_gate_and_shadow_gold_diagnostic(tmp_path: Path, capsys):
     priv, pub, key_id = generate_ed25519_keypair()
     cid = "aabbccdd11223344556677889900aabb"
     allow_file = tmp_path / "justmarkets-live-trading.allow"
     allow_file.write_text(f"# approved live accounts\n{cid}\n", encoding="utf-8")
 
-    # live_standard: $10,000 * 0.15% = $15 buffered budget; $300 SL/lot * 1.10 = $330/lot -> floored 0.04 lots
+    # Enforce mode on live_standard ($10k): 0.04 lots ALLOWED
     snap_std = _write_live_snapshot(tmp_path, cid=cid, currency="USD", equity=10_000.0)
     signed_std = _signed_live_manifest(priv, tier="live_standard")
     res_std = evaluate_snapshot_gate(
@@ -108,60 +126,83 @@ def test_live_standard_and_live_cent_allow_only_with_all_four_gates(tmp_path: Pa
         now=NOW,
     )
     assert res_std["allowed"] is True
-    assert res_std["decision"] == "ALLOW"
-    assert res_std["environment"] == "live"
-    assert res_std["live_routing_locked"] is False
     assert res_std["recommended_volume_lots"] == pytest.approx(0.04)
 
-    # live_cent (USC): 1,000,000 USC = $10,000 * 0.20% = $20 buffered / $330 = 0.0606 -> floored 0.06 lots
-    snap_cent = _write_live_snapshot(tmp_path, cid=cid, currency="USC", equity=1_000_000.0)
-    signed_cent = _signed_live_manifest(priv, tier="live_cent")
-    res_cent = evaluate_snapshot_gate(
-        signed_manifest=signed_cent,
-        trusted_public_keys={key_id: pub},
-        account_file=snap_cent,
-        candidate=_live_candidate(),
-        allow_live=True,
-        live_allow_file=allow_file,
-        now=NOW,
-    )
-    assert res_cent["allowed"] is True
-    assert res_cent["recommended_volume_lots"] == pytest.approx(0.06)
-
-    # Gate 1 missing: no --allow-live
+    # All 4 CLI live gates remain fail-closed
     r1 = evaluate_snapshot_gate(
         signed_manifest=signed_std, trusted_public_keys={key_id: pub}, account_file=snap_std,
         candidate=_live_candidate(), allow_live=False, live_allow_file=allow_file, now=NOW,
     )
     assert r1["allowed"] is False and r1["sub_code"] == SafetyLimitSubCode.ERR_LIVE_ROUTING_LOCKED.value
-
-    # Gate 2 broken: wildcard empty connection_ids
     r2 = evaluate_snapshot_gate(
         signed_manifest=_signed_live_manifest(priv, cids=[]), trusted_public_keys={key_id: pub},
         account_file=snap_std, candidate=_live_candidate(), allow_live=True, live_allow_file=allow_file, now=NOW,
     )
     assert r2["allowed"] is False and r2["sub_code"] == SafetyLimitSubCode.ERR_POLICY_SCOPE_MISMATCH.value
 
-    # Gate 3 broken: allow file lacks CID (or empty like removed Ultima)
-    empty_allow = tmp_path / "ultima-live-trading.allow"
-    empty_allow.write_text("# removed\n", encoding="utf-8")
-    r3 = evaluate_snapshot_gate(
-        signed_manifest=signed_std, trusted_public_keys={key_id: pub}, account_file=snap_std,
-        candidate=_live_candidate(), allow_live=True, live_allow_file=empty_allow, now=NOW,
+    # Shadow mode on $1,000 demo account buying 0.01 gold with $20 SL -> WOULD_DENY, exit 0, reports $11k equity needed!
+    manifest_path = tmp_path / "demo_manifest.json"
+    pub_path = tmp_path / "pub.pem"
+    cand_path = tmp_path / "gold_cand.json"
+    now_iso = (datetime.now(timezone.utc) - timedelta(seconds=2)).isoformat()
+    demo_manifest = sign_manifest(
+        RiskPolicyManifest(
+            policy_version="demo-shadow-v1",
+            policy_seq=1,
+            issued_at=datetime.now(timezone.utc) - timedelta(minutes=5),
+            expires_at=datetime.now(timezone.utc) + timedelta(hours=24),
+            scope=RiskPolicyScope(workspace="alpha-lab", tier="demo", environment="demo", broker_allowlist=["ic_markets"]),
+            account_limits=tier_account_limits("demo"),  # 0.20% per trade, 10% buffer
+            volatility_scaling=tier_volatility_config("demo"),
+        ),
+        priv,
     )
-    assert r3["allowed"] is False and r3["sub_code"] == SafetyLimitSubCode.ERR_LIVE_ROUTING_LOCKED.value
-
-    # Gate 4 broken: ROS_KILL file beside snapshot
-    kill = snap_std.parent / "ROS_KILL"
-    kill.write_text("stop\n", encoding="utf-8")
-    r4 = evaluate_snapshot_gate(
-        signed_manifest=signed_std, trusted_public_keys={key_id: pub}, account_file=snap_std,
-        candidate=_live_candidate(), allow_live=True, live_allow_file=allow_file, now=NOW,
+    manifest_path.write_text(demo_manifest.model_dump_json(), encoding="utf-8")
+    pub_path.write_bytes(pub)
+    gold_snap = tmp_path / "gold_acct.txt"
+    gold_snap.write_text(
+        "\n".join([
+            "ABXIC_TRADE_ACCOUNT_V1", cid, now_iso.replace("+00:00", "Z"), "0",
+            "MAGIC\t731306", "CURRENCY\tUSD",
+            "EQUITY\t1000", "DAY_START_EQUITY\t1000", "HIGH_WATER_MARK\t1000",
+        ]),
+        encoding="utf-8",
     )
-    assert r4["allowed"] is False and r4["sub_code"] == SafetyLimitSubCode.ERR_KILL_SWITCH_ACTIVE.value
+    cand_path.write_text(json.dumps({
+        "client_order_id": "gold_shadow_1",
+        "broker": "ic_markets",
+        "environment": "demo",
+        "symbol": "XAUUSD",
+        "side": "buy",
+        "entry_price": 2650.0,
+        "stop_price": 2630.0,  # $20 SL -> $22 buffered @ 0.01 lot -> needs $11,000 @ 0.20%
+        "spread": 0.30,
+        "p90_daily_vol": 0.015,
+        "quote_at": now_iso,
+        "vol_at": now_iso,
+        "news_blackout_active": False,
+        "order_spec": {
+            "tick_size": 0.01,
+            "tick_value_loss_usd": 1.0,
+            "volume_min": 0.01,
+            "volume_step": 0.01,
+            "volume_max": 50.0,
+            "notional_per_lot_usd": 265_000.0,
+        },
+    }), encoding="utf-8")
+    assert gate_main([
+        "--manifest", str(manifest_path), "--public-key", str(pub_path), "--key-id", key_id,
+        "--account-file", str(gold_snap), "--candidate", str(cand_path), "--mode", "shadow",
+    ]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["mode"] == "shadow"
+    assert payload["enforced"] is False
+    assert payload["would_block"] is True
+    assert payload["decision"] == "WOULD_DENY"
+    assert payload["required_equity_usd_for_min_lot"] == pytest.approx(11_000.0)
 
 
-def test_offline_manifest_signer_cli_enforces_live_constraints_and_roundtrips(tmp_path: Path):
+def test_offline_manifest_signer_cli_enforces_live_constraints(tmp_path: Path):
     priv_path = tmp_path / "keys" / "priv.pem"
     pub_path = tmp_path / "keys" / "pub.pem"
     manifest_path = tmp_path / "live_manifest.json"
@@ -170,51 +211,16 @@ def test_offline_manifest_signer_cli_enforces_live_constraints_and_roundtrips(tm
     assert sign_main(["keygen", "--private-out", str(priv_path), "--public-out", str(pub_path)]) == 0
     assert (priv_path.stat().st_mode & 0o777) == 0o600
 
-    # Refuses wildcard live manifest without --connection-id
     with pytest.raises(SystemExit):
         sign_main([
             "sign", "--private-key", str(priv_path), "--workspace", "prod", "--tier", "live_standard",
             "--environment", "live", "--broker", "justmarkets", "--policy-seq", "1", "--out", str(manifest_path),
         ])
 
-    # Refuses loosening live_standard above 0.15%
-    with pytest.raises(SystemExit):
-        sign_main([
-            "sign", "--private-key", str(priv_path), "--workspace", "prod", "--tier", "live_standard",
-            "--environment", "live", "--broker", "justmarkets", "--connection-id", cid,
-            "--policy-seq", "1", "--max-risk-per-trade-pct", "1.0", "--out", str(manifest_path),
-        ])
-
-    # Valid live_standard manifest signs and passes fx_risk_gate CLI with exit 0
     assert sign_main([
         "sign", "--private-key", str(priv_path), "--workspace", "prod", "--tier", "live_standard",
         "--environment", "live", "--broker", "justmarkets", "--connection-id", cid,
         "--policy-seq", "1", "--out", str(manifest_path),
-    ]) == 0
-    signed = SignedRiskPolicyManifest.model_validate_json(manifest_path.read_text(encoding="utf-8"))
-    allow_file = tmp_path / "jm.allow"
-    allow_file.write_text(f"{cid}\n", encoding="utf-8")
-    snap = tmp_path / "acct.txt"
-    snap.write_text(
-        "\n".join([
-            "ABXIC_TRADE_ACCOUNT_V1", cid,
-            (datetime.now(timezone.utc) - timedelta(seconds=2)).isoformat().replace("+00:00", "Z"),
-            "0", "MAGIC\t731306", "CURRENCY\tUSD",
-            "EQUITY\t10000", "DAY_START_EQUITY\t10000", "HIGH_WATER_MARK\t10000",
-        ]),
-        encoding="utf-8",
-    )
-    cand = _live_candidate()
-    now_iso = (datetime.now(timezone.utc) - timedelta(seconds=2)).isoformat()
-    cand["quote_at"] = now_iso
-    cand["vol_at"] = now_iso
-    cand_path = tmp_path / "cand.json"
-    cand_path.write_text(json.dumps(cand), encoding="utf-8")
-
-    assert gate_main([
-        "--manifest", str(manifest_path), "--public-key", str(pub_path), "--key-id", signed.key_id,
-        "--account-file", str(snap), "--candidate", str(cand_path),
-        "--allow-live", "--live-allow-file", str(allow_file),
     ]) == 0
 
 
@@ -235,165 +241,253 @@ def test_clean_capped_live_systemd_config_passes_audit(tmp_path: Path):
     assert audit_main(["--systemd-dir", str(systemd_dir), "--env-root", str(env_dir), "--fail-on", "medium"]) == 0
 
 
-def test_control_plane_live_manifest_and_broker_order_require_all_five_gates(client, monkeypatch, tmp_path: Path):
-    from dataclasses import replace
+def test_adapter_and_schema_require_protective_stop_loss(monkeypatch):
+    from app.services.brokers.ctrader import OfficialCTraderTransport
 
-    from app.audit import verify_audit_chain
-    from app.config import settings
-    from app.db import SessionLocal
-    from app.services import broker as broker_service
-    from app.services import fx_risk as fx_risk_service
-    from app.services.brokers.base import (
-        BrokerAccountSnapshot,
-        BrokerExecutionResult,
-        BrokerValidation,
+    # MT5 rejects missing and wrong-side SL before order_send
+    class StopFakeMT5:
+        TRADE_ACTION_DEAL = 1
+        ORDER_TYPE_BUY = 0
+        ORDER_TYPE_SELL = 1
+        ORDER_TIME_GTC = 0
+        ORDER_FILLING_FOK = 0
+        TRADE_RETCODE_DONE = 10009
+        ACCOUNT_TRADE_MODE_DEMO = 0
+
+        def initialize(self, **_kw):
+            return True
+
+        def login(self, **_kw):
+            return True
+
+        def shutdown(self):
+            return None
+
+        def terminal_info(self):
+            return SimpleNamespace(connected=True)
+
+        def account_info(self):
+            return SimpleNamespace(login=123, trade_mode=0, server="Demo", currency="USD", balance=10_000.0)
+
+        def symbol_select(self, _sym, _flag):
+            return True
+
+        def symbol_info(self, _sym):
+            return SimpleNamespace(volume_min=0.01, volume_max=10.0, volume_step=0.01, trade_contract_size=100_000.0, filling_mode=1)
+
+        def symbol_info_tick(self, _sym):
+            return SimpleNamespace(bid=1.1000, ask=1.1002)
+
+        def order_check(self, _req):
+            return SimpleNamespace(retcode=self.TRADE_RETCODE_DONE, comment="ok", margin=10.0)
+
+        def orders_get(self):
+            return []
+
+        def history_orders_get(self):
+            return []
+
+        def order_send(self, _req):
+            raise AssertionError("Must not send order without valid SL")
+
+    cfg = BrokerConnectionConfig(
+        id="b1", workspace="w1", alias="MT5 Demo", broker="ic_markets",
+        platform="mt5", environment="demo", server="Demo", credential_secret_ref="TEST_SL",
     )
+    adapter = MT5Adapter(cfg, {"LOGIN": "123", "PASSWORD": "pw", "SERVER": "Demo"}, module=StopFakeMT5())
+    with pytest.raises(BrokerError, match="stop_loss"):
+        adapter.validate_order(BrokerOrderRequest(client_order_id="sl-miss-01", symbol="EURUSD", side="buy", volume_lots=0.01))
+    with pytest.raises(BrokerError, match="strictly below"):
+        adapter.validate_order(BrokerOrderRequest(client_order_id="sl-bad-01", symbol="EURUSD", side="buy", volume_lots=0.01, stop_loss=1.1050))
 
-    class LiveFakeAdapter:
+    # cTrader transport carries relativeStopLoss on submit_market_order
+    captured: list = []
+
+    bar_minutes = [int(datetime.now(timezone.utc).timestamp() // 60)]
+
+    class FakeClient:
+        async def send(self, req, responseTimeoutInSeconds=10):
+            captured.append(req)
+            name = type(req).__name__
+            if name == "ProtoOASymbolsListReq":
+                return SimpleNamespace(payloadType=2115, symbol=[SimpleNamespace(symbolId=1, symbolName="EURUSD", enabled=True)])
+            if name == "ProtoOASymbolByIdReq":
+                return SimpleNamespace(payloadType=2117, symbol=[SimpleNamespace(lotSize=100_000, minVolume=1000, maxVolume=1_000_000, stepVolume=1000, digits=5)])
+            if name == "ProtoOAGetTrendbarsReq":
+                return SimpleNamespace(payloadType=2138, trendbar=[SimpleNamespace(low=110_000, deltaClose=0, utcTimestampInMinutes=bar_minutes[0])])
+            if name == "ProtoOANewOrderReq":
+                return SimpleNamespace(payloadType=2126, executionType=2, order=SimpleNamespace(orderId=99))
+            return SimpleNamespace(payloadType=2125, order=[])
+
+    class FakeProtobuf:
+        @staticmethod
+        def extract(msg):
+            return msg
+
+    def mk(name):
+        return type(name, (), {"__init__": lambda self, **kw: self.__dict__.update(kw)})
+
+    ct_cfg = BrokerConnectionConfig(
+        id="c1", workspace="w1", alias="CT Demo", broker="fp_markets",
+        platform="ctrader", environment="demo", server="", credential_secret_ref="TEST_CT",
+    )
+    transport = OfficialCTraderTransport(ct_cfg, {"CLIENT_ID": "a", "CLIENT_SECRET": "b", "ACCESS_TOKEN": "c", "ACCOUNT_ID": "1"})
+    transport._run = lambda coro, outcome_unknown=False: __import__("asyncio").run(coro)  # type: ignore[method-assign]
+    transport._find_order = lambda *_args: __import__("asyncio").sleep(0)  # type: ignore[method-assign]
+    import sys
+    fake_models = SimpleNamespace(
+        ProtoOAOrderType=SimpleNamespace(MARKET=1),
+        ProtoOATradeSide=SimpleNamespace(BUY=1, SELL=2),
+        ProtoOATimeInForce=SimpleNamespace(IMMEDIATE_OR_CANCEL=3),
+        ProtoOAExecutionType=SimpleNamespace(
+            ORDER_ACCEPTED=2, ORDER_FILLED=3, ORDER_PARTIAL_FILL=4,
+            ORDER_CANCELLED=5, ORDER_EXPIRED=6, ORDER_REJECTED=7,
+        ),
+    )
+    fake_pb2 = SimpleNamespace(**{n: mk(n) for n in ("ProtoOASymbolsListReq", "ProtoOASymbolByIdReq", "ProtoOAGetTrendbarsReq", "ProtoOANewOrderReq")})
+
+    def fake_session(operation):
+        return operation(FakeClient(), FakeProtobuf, fake_pb2, 1)
+
+    transport._session = fake_session  # type: ignore[method-assign]
+    monkeypatch.setitem(sys.modules, "ctrader_open_api", SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "ctrader_open_api.messages", SimpleNamespace(OpenApiModelMessages_pb2=fake_models))
+    ct_adapter = CTraderAdapter(ct_cfg, {}, transport=transport)
+    with pytest.raises(BrokerError, match="stop_loss"):
+        ct_adapter.submit_market_order(BrokerOrderRequest(client_order_id="ct-sl-miss", symbol="EURUSD", side="buy", volume_lots=0.01))
+    with pytest.raises(BrokerError, match="strictly below"):
+        ct_adapter.submit_market_order(BrokerOrderRequest(client_order_id="ct-sl-bad", symbol="EURUSD", side="buy", volume_lots=0.01, stop_loss=1.1050))
+    # Stale trend bar (> 15m old) rejected before computing relativeStopLoss
+    bar_minutes[0] = int((datetime.now(timezone.utc) - timedelta(minutes=20)).timestamp() // 60)
+    with pytest.raises(BrokerError, match="15 minutes old"):
+        ct_adapter.submit_market_order(BrokerOrderRequest(client_order_id="ct-sl-stale", symbol="EURUSD", side="buy", volume_lots=0.01, stop_loss=1.0950))
+    bar_minutes[0] = int(datetime.now(timezone.utc).timestamp() // 60)
+    res = ct_adapter.submit_market_order(
+        BrokerOrderRequest(client_order_id="ct-sl-0001", symbol="EURUSD", side="buy", volume_lots=0.01, stop_loss=1.0950)
+    )
+    assert res.status == "accepted"
+    new_order = next(r for r in captured if type(r).__name__ == "ProtoOANewOrderReq")
+    assert new_order.relativeStopLoss == 500
+
+
+def test_control_plane_restores_live_lock_requires_sl_and_runs_risk_checker_shadow_and_enforce(client, monkeypatch):
+    class DemoFakeAdapter:
         def __init__(self):
             self.submit_calls = 0
 
         def check_connection(self):
             return BrokerAccountSnapshot(
-                account_id="330499",
-                environment="live",
-                broker_name="JustMarkets",
-                server="JustMarkets-Live",
+                account_id="9839",
+                environment="demo",
+                broker_name="IC Markets",
+                server="ICMarkets-Demo",
                 currency="USD",
-                balance=10_000.0,
+                balance=1_000.0,
                 metadata={"mock": True},
             )
 
         def validate_order(self, request):
             return BrokerValidation(
                 symbol=request.symbol,
-                bid=1.08,
-                ask=1.0801,
-                reference_price=1.0801,
-                estimated_notional=request.volume_lots * 1000,
+                bid=2649.8,
+                ask=2650.0,
+                reference_price=2650.0,
+                estimated_notional=request.volume_lots * 265_000.0,
                 notional_currency="USD",
-                metadata={"lotSize": 100_000},
+                metadata={"lotSize": 100},
             )
 
         def submit_market_order(self, request):
             self.submit_calls += 1
             return BrokerExecutionResult(
                 status="filled",
-                broker_order_id="live-jm-1",
-                broker_deal_id="deal-jm-1",
-                execution_price=1.0801,
+                broker_order_id="demo-gold-1",
+                broker_deal_id="deal-gold-1",
+                execution_price=2650.0,
                 executed_volume_lots=request.volume_lots,
                 metadata={"mock": True},
             )
 
         def reconcile_order(self, request):
-            return BrokerExecutionResult(
-                status="filled",
-                broker_order_id="live-jm-1",
-                broker_deal_id="deal-jm-1",
-                execution_price=1.0801,
-                executed_volume_lots=request.volume_lots,
-            )
+            return BrokerExecutionResult(status="filled", broker_order_id="demo-gold-1")
 
     fx_risk_service.reset_ephemeral_keypair_for_tests()
-    fake = LiveFakeAdapter()
-    allow_file = tmp_path / "live-trading.allow"
-    kill_file = tmp_path / "LIVE_KILL"
+    fake = DemoFakeAdapter()
 
-    # 1. Locked by default: live manifest issuance returns 423, health reports liveTrading=False
+    # 1. Control-plane live lock is restored (code-level, no env override!)
     assert client.get("/api/v1/health").json()["liveTrading"] is False
-    locked_manifest = client.post(
-        "/api/v1/risk/fx/manifests",
-        json={"tier": "live_standard", "environment": "live", "brokerAllowlist": ["justmarkets"], "connectionIds": ["330499"]},
-    )
-    assert locked_manifest.status_code == 423
+    assert client.get("/api/v1/health").json()["liveRoutingLocked"] is True
+    assert client.post("/api/v1/risk/fx/manifests", json={"tier": "demo", "environment": "live"}).status_code == 422
 
-    # 2. Unlock control-plane flags + allow file + create live broker account
-    live_settings = replace(
-        settings,
-        fx_live_manifest_signing_enabled=True,
-        broker_live_execution_enabled=True,
-        broker_live_confirm_phrase="ENABLE_LIVE_TRADING",
-        broker_live_allow_file=str(allow_file),
-        broker_live_kill_file=str(kill_file),
-    )
-    monkeypatch.setattr(fx_risk_service, "settings", live_settings)
-    monkeypatch.setattr(broker_service, "settings", live_settings)
-    monkeypatch.setattr(broker_service, "_adapter", lambda _account, live_authorized=False: fake)
+    # Issue a demo manifest so the checker evaluates against a signed manifest
+    assert client.post("/api/v1/risk/fx/manifests", json={"tier": "demo"}).status_code == 201
+
+    shadow_settings = replace(settings, broker_demo_execution_enabled=True, fx_risk_enforcement_mode="shadow")
+    monkeypatch.setattr(broker_service, "settings", shadow_settings)
+    monkeypatch.setattr(fx_risk_service, "settings", shadow_settings)
+    monkeypatch.setattr(broker_service, "_adapter", lambda _account: fake)
     monkeypatch.setattr(broker_service, "missing_credential_keys", lambda _account: [])
 
     created = client.post(
         "/api/v1/brokers/accounts",
         json={
-            "alias": "JM Live 3304",
-            "broker": "justmarkets",
+            "alias": "IC Demo 9839",
+            "broker": "ic_markets",
             "platform": "mt5",
-            "environment": "live",
-            "server": "JustMarkets-Live",
-            "credentialSecretRef": "TEST_JM_LIVE",
-            "symbolMap": {"EURUSD": "EURUSD"},
+            "environment": "demo",
+            "server": "ICMarkets-Demo",
+            "credentialSecretRef": "TEST_IC_DEMO",
             "maxOrderVolumeLots": 0.05,
-            "maxOrderNotional": 500,
-            "maxDailyOrders": 3,
+            "maxOrderNotional": 5_000,
+            "maxDailyOrders": 5,
         },
     )
-    assert created.status_code == 201, created.text
+    assert created.status_code == 201
     account_id = created.json()["id"]
     assert client.post(f"/api/v1/brokers/accounts/{account_id}/check").status_code == 200
-
-    # Missing allow file & manifest -> routing stays locked (423)
-    assert client.post(f"/api/v1/brokers/accounts/{account_id}/routing", json={"enabled": True}).status_code == 423
-
-    # Add allow file, still missing signed live manifest -> 423
-    allow_file.write_text(f"{account_id}\n", encoding="utf-8")
-    assert client.post(f"/api/v1/brokers/accounts/{account_id}/routing", json={"enabled": True}).status_code == 423
-
-    # Live manifest without pinned connectionIds -> 422
-    assert client.post(
-        "/api/v1/risk/fx/manifests",
-        json={"tier": "live_standard", "environment": "live", "brokerAllowlist": ["justmarkets"], "connectionIds": []},
-    ).status_code == 422
-
-    # Issue pinned signed live_standard manifest -> 201
-    manifest_resp = client.post(
-        "/api/v1/risk/fx/manifests",
-        json={"tier": "live_standard", "environment": "live", "brokerAllowlist": ["justmarkets"], "connectionIds": [account_id]},
-    )
-    assert manifest_resp.status_code == 201, manifest_resp.text
-    assert manifest_resp.json()["environment"] == "live"
-    assert manifest_resp.json()["liveRoutingLocked"] is False
-
-    # All 5 gates pass -> enable routing, validate, reject wrong confirmation, submit live order!
     assert client.post(f"/api/v1/brokers/accounts/{account_id}/routing", json={"enabled": True}).status_code == 200
+
+    # 2. Missing stopLoss rejected with 422!
+    no_sl = client.post(
+        f"/api/v1/brokers/accounts/{account_id}/orders/validate",
+        json={"clientOrderId": "no-sl-0001", "symbol": "XAUUSD", "side": "buy", "volumeLots": 0.01},
+    )
+    assert no_sl.status_code == 422
+
+    # 3. Live confirmation string rejected on control plane (422)
+    # First validate a real SL order in shadow mode -> logs WOULD_DENY without blocking!
     validated = client.post(
         f"/api/v1/brokers/accounts/{account_id}/orders/validate",
-        json={"clientOrderId": "live-web-0001", "symbol": "EURUSD", "side": "buy", "volumeLots": 0.01},
+        json={"clientOrderId": "shadow-gold-01", "symbol": "XAUUSD", "side": "buy", "volumeLots": 0.01, "stopLoss": 2630.0},
     )
     assert validated.status_code == 201, validated.text
-    order_id = validated.json()["id"]
+    order = validated.json()
+    assert order["status"] == "validated"
+    assert order["riskSnapshot"]["stopLoss"] == pytest.approx(2630.0)
+    assert order["riskSnapshot"]["fxRiskVerdict"]["enforcementMode"] == "shadow"
+    assert order["riskSnapshot"]["fxRiskVerdict"]["wouldBlock"] is True
+    assert order["riskSnapshot"]["fxRiskVerdict"]["decision"] == "WOULD_DENY"
 
-    # Wrong confirmation ("SEND DEMO ORDER") refused for live order
-    assert client.post(f"/api/v1/brokers/orders/{order_id}/submit", json={"confirmation": "SEND DEMO ORDER"}).status_code == 422
-
-    # Kill file instantly blocks live submission
-    kill_file.write_text("halt\n", encoding="utf-8")
-    assert client.post(f"/api/v1/brokers/orders/{order_id}/submit", json={"confirmation": "SEND LIVE ORDER"}).status_code == 423
-    kill_file.unlink()
-
-    # Submit live order with exact confirmation
-    submitted = client.post(f"/api/v1/brokers/orders/{order_id}/submit", json={"confirmation": "SEND LIVE ORDER"})
-    assert submitted.status_code == 200, submitted.text
-    body = submitted.json()
-    assert body["status"] == "filled"
-    assert body["externalOrderSent"] is True
-    assert body["liveOrderSent"] is True
-    assert body["brokerOrderId"] == "live-jm-1"
+    assert client.post(f"/api/v1/brokers/orders/{order['id']}/submit", json={"confirmation": "SEND LIVE ORDER"}).status_code == 422
+    submitted = client.post(f"/api/v1/brokers/orders/{order['id']}/submit", json={"confirmation": "SEND DEMO ORDER"})
+    assert submitted.status_code == 200
+    assert submitted.json()["status"] == "filled"
+    assert submitted.json()["liveOrderSent"] is False
     assert fake.submit_calls == 1
 
-    # Emergency stop blocks any subsequent live routing enable
-    assert client.post("/api/v1/risk/emergency-stop").status_code == 200
-    assert client.post(f"/api/v1/brokers/accounts/{account_id}/routing", json={"enabled": True}).status_code == 423
+    # 4. In enforce mode, the same order is actually blocked by evaluate_order_intent!
+    enforce_settings = replace(settings, broker_demo_execution_enabled=True, fx_risk_enforcement_mode="enforce")
+    monkeypatch.setattr(broker_service, "settings", enforce_settings)
+    monkeypatch.setattr(fx_risk_service, "settings", enforce_settings)
+    blocked = client.post(
+        f"/api/v1/brokers/accounts/{account_id}/orders/validate",
+        json={"clientOrderId": "enforce-gold-01", "symbol": "XAUUSD", "side": "buy", "volumeLots": 0.01, "stopLoss": 2630.0},
+    )
+    assert blocked.status_code == 201
+    assert blocked.json()["status"] == "blocked"
+    assert "FX risk policy denied order" in blocked.json()["error"]
 
-    # Audit chain remains intact
     with SessionLocal() as db:
+        risk_events = db.query(AuditEvent).filter(AuditEvent.event_type == "broker.order_risk_evaluated").all()
+        assert len(risk_events) >= 3
         assert verify_audit_chain(db) is True

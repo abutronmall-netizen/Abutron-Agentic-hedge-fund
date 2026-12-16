@@ -46,7 +46,6 @@ from .services.broker import (
     reconcile_broker_order,
     serialize_broker_account,
     serialize_broker_order,
-    server_live_routing_configured,
     set_broker_routing,
     submit_broker_order,
     update_broker_account,
@@ -111,13 +110,12 @@ def _broker_errors():
 @router.get("/health")
 def health(db: Session = Depends(get_db)) -> dict[str, Any]:
     db.execute(text("SELECT 1"))
-    live_configured = server_live_routing_configured()
-    return {"status": "ok", "version": __version__, "database": "ready", "dataProvider": settings.data_provider, "agentProvider": settings.agent_provider, "schedulerEnabled": settings.scheduler_enabled, "durableWorker": settings.worker_enabled and not settings.job_inline_execution, "paperAutomationWorker": settings.paper_automation_worker_enabled, "brokerIntegration": True, "brokerDemoExecutionEnabled": settings.broker_demo_execution_enabled, "liveTrading": live_configured, "liveRoutingLocked": not live_configured, "paperExecution": "sandbox-only"}
+    return {"status": "ok", "version": __version__, "database": "ready", "dataProvider": settings.data_provider, "agentProvider": settings.agent_provider, "schedulerEnabled": settings.scheduler_enabled, "durableWorker": settings.worker_enabled and not settings.job_inline_execution, "paperAutomationWorker": settings.paper_automation_worker_enabled, "brokerIntegration": True, "brokerDemoExecutionEnabled": settings.broker_demo_execution_enabled, "liveTrading": False, "liveRoutingLocked": True, "paperExecution": "sandbox-only"}
 
 
 @router.get("/auth/session")
 def session(user: CurrentUser) -> dict:
-    return {"actor": user.actor, "role": "researcher" if user.role == "analyst" else user.role, "workspace": user.workspace, "authMode": settings.auth_mode, "liveTrading": server_live_routing_configured()}
+    return {"actor": user.actor, "role": "researcher" if user.role == "analyst" else user.role, "workspace": user.workspace, "authMode": settings.auth_mode, "liveTrading": False}
 
 
 @router.get("/research/runs", response_model=list[ResearchRunOut])
@@ -414,7 +412,7 @@ def submit_order_intent(order_id: str, payload: BrokerOrderSubmit, user: Current
     check_rate_limit(db, user, "write")
     with _broker_errors():
         order = get_broker_order(db, order_id, user.workspace)
-        return serialize_broker_order(submit_broker_order(db, order, user.actor, confirmation=payload.confirmation))
+        return serialize_broker_order(submit_broker_order(db, order, user.actor))
 
 
 @router.post("/brokers/orders/{order_id}/reconcile")
@@ -522,5 +520,4 @@ def public_config(user: CurrentUser, db: Session = Depends(get_db)) -> dict:
         account.environment == "demo" and serialize_broker_account(account)["connected"]
         for account in list_broker_accounts(db, user.workspace)
     )
-    live_configured = server_live_routing_configured()
-    return {"dataProvider": settings.data_provider, "agentProvider": settings.agent_provider, "model": settings.model_name, "authMode": settings.auth_mode, "scheduler": {"enabled": settings.scheduler_enabled, "timeUtc": settings.scheduler_time_utc, "tickers": settings.scheduler_tickers}, "capabilities": {"liveTrading": live_configured, "paperTrading": True, "externalOrderRoute": settings.broker_demo_execution_enabled or live_configured, "brokerIntegration": True, "brokerDemoExecutionEnabled": settings.broker_demo_execution_enabled, "liveRoutingLocked": not live_configured, "realTimeMarketData": False, "durableJobs": True, "autonomousPaperTrading": True, "paperAutomationWorker": settings.paper_automation_worker_enabled, "brokerDemoConnected": broker_demo_connected, "externalAuditConfigured": bool(settings.audit_export_s3_bucket), "notificationsConfigured": bool(settings.notification_webhook_url and settings.notification_webhook_secret)}}
+    return {"dataProvider": settings.data_provider, "agentProvider": settings.agent_provider, "model": settings.model_name, "authMode": settings.auth_mode, "scheduler": {"enabled": settings.scheduler_enabled, "timeUtc": settings.scheduler_time_utc, "tickers": settings.scheduler_tickers}, "capabilities": {"liveTrading": False, "paperTrading": True, "externalOrderRoute": settings.broker_demo_execution_enabled, "brokerIntegration": True, "brokerDemoExecutionEnabled": settings.broker_demo_execution_enabled, "liveRoutingLocked": True, "realTimeMarketData": False, "durableJobs": True, "autonomousPaperTrading": True, "paperAutomationWorker": settings.paper_automation_worker_enabled, "brokerDemoConnected": broker_demo_connected, "externalAuditConfigured": bool(settings.audit_export_s3_bucket), "notificationsConfigured": bool(settings.notification_webhook_url and settings.notification_webhook_secret)}}

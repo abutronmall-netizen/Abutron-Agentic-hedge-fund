@@ -40,7 +40,7 @@ def account_payload(**overrides):
 
 
 def order_payload(**overrides):
-    payload = {"clientOrderId": "client-demo-0001", "symbol": "EURUSD", "side": "buy", "volumeLots": 0.01}
+    payload = {"clientOrderId": "client-demo-0001", "symbol": "EURUSD", "side": "buy", "volumeLots": 0.01, "stopLoss": 1.095}
     payload.update(overrides)
     return payload
 
@@ -359,12 +359,13 @@ def test_mt5_contract_validates_account_and_deduplicates_orders():
     adapter = MT5Adapter(connection_config(platform="mt5"), credentials, module=module)
     snapshot = adapter.check_connection()
     assert snapshot.account_id == "123" and snapshot.environment == "demo"
-    request = BrokerOrderRequest(client_order_id="client-mt5-0001", symbol="EURUSD", side="buy", volume_lots=0.01)
+    request = BrokerOrderRequest(client_order_id="client-mt5-0001", symbol="EURUSD", side="buy", volume_lots=0.01, stop_loss=1.095)
     validation = adapter.validate_order(request)
     assert validation.reference_price == 1.1002 and validation.estimated_notional == pytest.approx(1100.2)
     result = adapter.submit_market_order(request)
     assert result.status == "filled" and result.broker_order_id == "42"
     assert module.sent[0]["comment"] == request.client_order_id
+    assert module.sent[0]["sl"] == pytest.approx(1.095)
 
     module.history = [SimpleNamespace(comment=request.client_order_id, ticket=42, state=module.ORDER_STATE_FILLED, price_current=1.1, volume_current=0)]
     duplicate = adapter.submit_market_order(request)

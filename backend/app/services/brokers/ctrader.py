@@ -16,6 +16,7 @@ from .base import (
     BrokerValidation,
     assert_live_routing_locked,
     redact_secrets,
+    require_stop_loss,
 )
 
 CTRADER_HOSTS = {"demo": "demo.ctraderapi.com", "live": "live.ctraderapi.com"}
@@ -49,6 +50,9 @@ class OfficialCTraderTransport:
     def __init__(self, config, credentials):
         self.config = config
         self.credentials = credentials
+
+    def broker_symbol(self, symbol: str) -> str:
+        return self.config.symbol_map.get(symbol.upper(), symbol.upper())
 
     def _imports(self):
         try:
@@ -186,6 +190,7 @@ class OfficialCTraderTransport:
             timestamp = int(bar.utcTimestampInMinutes) * 60
             if timestamp < int(time.time()) - 900:
                 raise BrokerError("price_stale", "The latest cTrader M1 reference bar is more than 15 minutes old")
+            require_stop_loss(request.side, close, request.stop_loss)
             return self._validation(light, details, request.volume_lots, close, timestamp)
 
         return self._run(self._session(operation))
@@ -262,7 +267,7 @@ class OfficialCTraderTransport:
         return None
 
     def submit_market_order(self, request: BrokerOrderRequest) -> BrokerExecutionResult:
-        assert_live_routing_locked(self.config.environment, allow_live_override=self.config.live_execution_authorized)
+        assert_live_routing_locked(self.config.environment)
         symbol = self.broker_symbol(request.symbol)
 
         async def operation(client, Protobuf, messages, account_id):
@@ -271,12 +276,31 @@ class OfficialCTraderTransport:
             if existing:
                 return existing
             light, details = await self._symbol_details(client, Protobuf, messages, account_id, symbol)
+            now_ms = int(time.time() * 1000)
+            bars = self._expect(Protobuf.extract(await client.send(messages.ProtoOAGetTrendbarsReq(
+                ctidTraderAccountId=account_id, symbolId=int(light.symbolId), period=1,
+                fromTimestamp=now_ms - 7 * 86_400_000, toTimestamp=now_ms, count=1,
+            ), responseTimeoutInSeconds=10)), 2138)
+            if not bars.trendbar:
+                raise BrokerError("price_unavailable", "cTrader returned no recent indicative trend bar for SL validation")
+            bar = bars.trendbar[-1]
+            reference = ctrader_relative_price(int(bar.low), int(bar.deltaClose), int(details.digits))
+            if reference <= 0:
+                raise BrokerError("price_unavailable", "cTrader returned a non-positive indicative close")
+            timestamp = int(bar.utcTimestampInMinutes) * 60
+            if timestamp < int(time.time()) - 900:
+                raise BrokerError("price_stale", "The latest cTrader M1 reference bar is more than 15 minutes old")
+            stop_loss = require_stop_loss(request.side, reference, request.stop_loss)
+            relative_sl = round(abs(reference - stop_loss) * 100_000)
+            if relative_sl < 1:
+                raise BrokerError("invalid_stop_loss", "Stop-loss distance is smaller than cTrader's 1-unit relative precision")
             units = ctrader_volume_to_units(request.volume_lots, int(details.lotSize), int(details.minVolume), int(details.maxVolume), int(details.stepVolume))
             try:
                 message = await client.send(messages.ProtoOANewOrderReq(
                     ctidTraderAccountId=account_id, symbolId=int(light.symbolId), orderType=models.ProtoOAOrderType.MARKET,
                     tradeSide=models.ProtoOATradeSide.BUY if request.side == "buy" else models.ProtoOATradeSide.SELL,
                     volume=units, timeInForce=models.ProtoOATimeInForce.IMMEDIATE_OR_CANCEL,
+                    relativeStopLoss=relative_sl,
                     label=request.client_order_id, clientOrderId=request.client_order_id,
                     comment="Abutron validated broker-demo order" if self.config.environment == "demo" else "Abutron validated order",
                 ), responseTimeoutInSeconds=15)
@@ -312,11 +336,11 @@ class CTraderAdapter(BrokerAdapter):
         return snapshot
 
     def validate_order(self, request: BrokerOrderRequest) -> BrokerValidation:
-        assert_live_routing_locked(self.config.environment, allow_live_override=self.config.live_execution_authorized)
+        assert_live_routing_locked(self.config.environment)
         return self._client().validate_order(request)
 
     def submit_market_order(self, request: BrokerOrderRequest) -> BrokerExecutionResult:
-        assert_live_routing_locked(self.config.environment, allow_live_override=self.config.live_execution_authorized)
+        assert_live_routing_locked(self.config.environment)
         return self._client().submit_market_order(request)
 
     def reconcile_order(self, request: BrokerOrderRequest) -> BrokerExecutionResult:

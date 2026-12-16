@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from datetime import datetime, timezone
 from typing import Literal
 
@@ -212,6 +213,15 @@ class BrokerOrderValidate(BaseModel):
     symbol: str = Field(min_length=1, max_length=32)
     side: Literal["buy", "sell"]
     volume_lots: float = Field(gt=0, le=100)
+    # Every broker order must carry a finite positive protective stop loss.
+    stop_loss: float = Field(gt=0)
+
+    @field_validator("stop_loss")
+    @classmethod
+    def finite_stop_loss(cls, value: float) -> float:
+        if not math.isfinite(value):
+            raise ValueError("stop_loss must be finite")
+        return value
 
     @field_validator("symbol")
     @classmethod
@@ -223,7 +233,7 @@ class BrokerOrderValidate(BaseModel):
 
 
 class BrokerOrderSubmit(BaseModel):
-    confirmation: Literal["SEND DEMO ORDER", "SEND LIVE ORDER"]
+    confirmation: Literal["SEND DEMO ORDER"]
 
 
 class BrokerRoutingUpdate(BaseModel):
@@ -246,9 +256,8 @@ class FxManifestIssueRequest(BaseModel):
     model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True, extra="forbid")
 
     tier: Tier = "demo"
-    # Live manifest signing requires FX_LIVE_MANIFEST_SIGNING_ENABLED=true,
-    # tier in ("live_standard", "live_cent"), and explicit pinned connection_ids.
-    environment: Literal["demo", "live"] = "demo"
+    # Live manifest signing is intentionally locked off in this control plane.
+    environment: Literal["demo"] = "demo"
     broker_allowlist: list[str] = Field(default_factory=lambda: ["fp_markets", "ic_markets"], min_length=1, max_length=20)
     connection_ids: list[str] = Field(default_factory=list, max_length=50)
     ttl_hours: int | None = Field(default=None, ge=1, le=168)

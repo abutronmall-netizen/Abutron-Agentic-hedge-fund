@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import threading
 from datetime import datetime, timedelta, timezone
+from typing import Any
 from uuid import uuid4
 
 from cryptography.hazmat.primitives import serialization
@@ -12,6 +13,8 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from abutron_risk_core import (
+    AccountRiskState,
+    OrderIntent,
     RiskPolicyManifest,
     RiskPolicyScope,
     SignedRiskPolicyManifest,
@@ -22,14 +25,12 @@ from abutron_risk_core import (
     sign_manifest,
     tier_account_limits,
     tier_volatility_config,
-    verify_manifest,
 )
 
 from ..audit import append_audit
 from ..config import settings
 from ..models import RiskPolicyManifestRecord
 from ..schemas import FxManifestIssueRequest, FxOrderEvaluateRequest
-from .brokers.base import LIVE_CONFIRM_PHRASE
 from .risk import get_risk_policy
 
 _KEY_LOCK = threading.Lock()
@@ -91,11 +92,9 @@ def reset_ephemeral_keypair_for_tests() -> None:
         _DEV_KEYPAIR = None
 
 
-def _control_plane_live_routing_locked() -> bool:
-    return not (
-        settings.broker_live_execution_enabled
-        and settings.broker_live_confirm_phrase == LIVE_CONFIRM_PHRASE
-    )
+def enforcement_mode() -> str:
+    mode = (settings.fx_risk_enforcement_mode or "shadow").strip().lower()
+    return mode if mode in ("shadow", "enforce") else "shadow"
 
 
 def get_public_key_info() -> dict:
@@ -105,8 +104,8 @@ def get_public_key_info() -> dict:
         "keyId": key_id,
         "publicKeyPem": public_pem.decode("ascii"),
         "ephemeral": ephemeral,
-        "liveManifestSigningEnabled": settings.fx_live_manifest_signing_enabled,
-        "liveRoutingLocked": _control_plane_live_routing_locked(),
+        "enforcementMode": enforcement_mode(),
+        "liveRoutingLocked": True,
     }
 
 
@@ -127,7 +126,7 @@ def serialize_manifest_record(record: RiskPolicyManifestRecord, *, ephemeral: bo
         "expiresAt": record.expires_at,
         "createdBy": record.created_by,
         "createdAt": record.created_at,
-        "liveRoutingLocked": _control_plane_live_routing_locked(),
+        "liveRoutingLocked": True,
         **({"ephemeralSigningKey": ephemeral} if ephemeral is not None else {}),
     }
 
@@ -149,53 +148,12 @@ def list_manifests(db: Session, workspace: str, tier: str | None = None, limit: 
     return query.order_by(RiskPolicyManifestRecord.policy_seq.desc(), RiskPolicyManifestRecord.created_at.desc()).limit(limit).all()
 
 
-def verify_active_live_manifest(db: Session, workspace: str, candidate_ids: set[str]) -> tuple[bool, str]:
-    """Verify an unexpired, valid Ed25519-signed live manifest pins one of ``candidate_ids``."""
-    ids = {item.strip() for item in candidate_ids if item and item.strip()}
-    if not ids:
-        return False, "No broker account identifier available to match a signed live manifest"
-    try:
-        _, public_pem, key_id, _ = _signing_keypair()
-    except FxRiskServiceError as error:
-        return False, error.message
-    records = (
-        db.query(RiskPolicyManifestRecord)
-        .filter(
-            RiskPolicyManifestRecord.workspace == workspace,
-            RiskPolicyManifestRecord.environment == "live",
-            RiskPolicyManifestRecord.tier.in_(("live_standard", "live_cent")),
-        )
-        .order_by(RiskPolicyManifestRecord.policy_seq.desc(), RiskPolicyManifestRecord.created_at.desc())
-        .limit(20)
-        .all()
-    )
-    now = datetime.now(timezone.utc)
-    for record in records:
-        signed = _record_to_signed(record)
-        pinned = set(signed.manifest.scope.connection_ids)
-        if not (pinned & ids):
-            continue
-        ok, _code, msg = verify_manifest(signed, {key_id: public_pem}, now=now)
-        if ok:
-            return True, record.id
-        return False, f"Latest pinned live manifest {record.id} failed verification: {msg}"
-    return False, "No active signed live risk policy manifest pins this account"
-
-
 def issue_manifest(
     db: Session,
     workspace: str,
     actor: str,
     payload: FxManifestIssueRequest,
 ) -> tuple[RiskPolicyManifestRecord, bool]:
-    if payload.environment == "live":
-        if not settings.fx_live_manifest_signing_enabled:
-            raise FxRiskServiceError(423, "FX_LIVE_MANIFEST_SIGNING_ENABLED is off; live manifest signing is locked")
-        if payload.tier not in ("live_standard", "live_cent"):
-            raise FxRiskServiceError(422, f"Live manifests require tier 'live_standard' or 'live_cent' (got {payload.tier!r})")
-        if not any(cid.strip() for cid in payload.connection_ids):
-            raise FxRiskServiceError(422, "Live manifests must explicitly pin at least one connectionId")
-
     policy = get_risk_policy(db, workspace)
     limits = payload.account_limits or tier_account_limits(payload.tier)
 
@@ -230,7 +188,7 @@ def issue_manifest(
         scope=RiskPolicyScope(
             workspace=workspace,
             tier=payload.tier,
-            environment=payload.environment,
+            environment="demo",
             broker_allowlist=payload.broker_allowlist,
             connection_ids=payload.connection_ids,
         ),
@@ -245,7 +203,7 @@ def issue_manifest(
         id=f"fxpol_{uuid4().hex[:16]}",
         workspace=workspace,
         tier=payload.tier,
-        environment=payload.environment,
+        environment="demo",
         policy_version=manifest.policy_version,
         policy_seq=manifest.policy_seq,
         key_id=signed.key_id,
@@ -265,12 +223,11 @@ def issue_manifest(
         record.id,
         payload={
             "tier": record.tier,
-            "environment": record.environment,
+            "environment": "demo",
             "policy_version": record.policy_version,
             "policy_seq": record.policy_seq,
             "key_id": record.key_id,
             "payload_sha256": record.payload_sha256,
-            "pinned_connection_ids": manifest.scope.connection_ids,
             "max_risk_per_trade_pct": limits.max_risk_per_trade_pct,
             "max_aggregate_open_risk_pct": limits.max_aggregate_open_risk_pct,
             "max_daily_loss_pct": limits.max_daily_loss_pct,
@@ -313,14 +270,13 @@ def evaluate_intent(
         update={"kill_switch_active": payload.state.kill_switch_active or bool(policy.strategies_paused)}
     )
     signed = _record_to_signed(record)
-    allow_live_eval = record.environment == "live" and not _control_plane_live_routing_locked()
     verdict = evaluate_order_intent(
         signed,
         payload.intent,
         effective_state,
         {key_id: public_pem},
         min_policy_seq=latest.policy_seq,
-        allow_live=allow_live_eval,
+        allow_live=False,
     )
     append_audit(
         db,
@@ -344,6 +300,149 @@ def evaluate_intent(
         "verdict": verdict.model_dump(mode="json"),
         "manifestId": record.id,
         "externalOrderSent": False,
-        "liveRoutingLocked": not allow_live_eval if record.environment == "live" else _control_plane_live_routing_locked(),
+        "liveRoutingLocked": True,
         "ephemeralSigningKey": ephemeral,
     }
+
+
+def evaluate_broker_order_risk(
+    db: Session,
+    *,
+    workspace: str,
+    actor: str,
+    account_id: str,
+    broker: str,
+    environment: str,
+    account_currency: str,
+    account_balance: float | None,
+    snapshot_at: datetime | None,
+    order_id: str,
+    client_order_id: str,
+    symbol: str,
+    side: str,
+    volume_lots: float,
+    reference_price: float | None,
+    estimated_notional: float | None,
+    bid: float | None,
+    ask: float | None,
+    stop_loss: float,
+    daily_orders_count: int,
+    strategies_paused: bool,
+    stage: str,
+) -> dict[str, Any]:
+    """Run ``abutron_risk_core.evaluate_order_intent`` on every broker order validate/submit.
+
+    In ``shadow`` mode (default), records what the checker *would* block into both the order's
+    ``risk_snapshot`` and the SHA-256 audit chain without blocking broker-demo execution.
+    In ``enforce`` mode, any denial (or missing manifest/telemetry) blocks the order.
+    """
+    mode = enforcement_mode()
+    now = datetime.now(timezone.utc)
+    latest = (
+        db.query(RiskPolicyManifestRecord)
+        .filter(
+            RiskPolicyManifestRecord.workspace == workspace,
+            RiskPolicyManifestRecord.environment == "demo",
+            RiskPolicyManifestRecord.tier == "demo",
+        )
+        .order_by(RiskPolicyManifestRecord.policy_seq.desc())
+        .first()
+    )
+    if latest is None:
+        result: dict[str, Any] = {
+            "evaluated": False,
+            "stage": stage,
+            "enforcementMode": mode,
+            "decision": "DENY" if mode == "enforce" else "WOULD_DENY",
+            "wouldBlock": True,
+            "subCode": "ERR_MISSING_REQUIRED_INPUT",
+            "reason": "No signed demo FX risk policy manifest issued for workspace",
+            "manifestId": None,
+            "evaluatedAt": now.isoformat(),
+        }
+        append_audit(db, "broker.order_risk_evaluated", actor, order_id, result, workspace=workspace)
+        return result
+
+    try:
+        _, public_pem, key_id, _ = _signing_keypair()
+    except FxRiskServiceError as error:
+        result = {
+            "evaluated": False,
+            "stage": stage,
+            "enforcementMode": mode,
+            "decision": "DENY" if mode == "enforce" else "WOULD_DENY",
+            "wouldBlock": True,
+            "subCode": "ERR_POLICY_SIGNATURE_INVALID",
+            "reason": error.message,
+            "manifestId": latest.id,
+            "evaluatedAt": now.isoformat(),
+        }
+        append_audit(db, "broker.order_risk_evaluated", actor, order_id, result, workspace=workspace)
+        return result
+
+    equity = float(account_balance) if account_balance is not None and account_balance > 0 else 1.0
+    checked_at = snapshot_at.astimezone(timezone.utc) if snapshot_at and snapshot_at.tzinfo else (snapshot_at.replace(tzinfo=timezone.utc) if snapshot_at else now)
+    stop_dist = abs(reference_price - stop_loss) if reference_price is not None and reference_price > 0 else None
+    spread = (ask - bid) if bid is not None and ask is not None and ask >= bid else None
+    stop_risk_est = (
+        estimated_notional * (stop_dist / reference_price)
+        if estimated_notional is not None and estimated_notional > 0 and reference_price is not None and reference_price > 0 and stop_dist is not None and stop_dist > 0
+        else None
+    )
+
+    state = AccountRiskState(
+        connection_id=account_id,
+        broker=broker,
+        environment="demo" if environment != "live" else "live",
+        account_currency=(account_currency or "USD").strip().upper(),
+        equity_usd=equity,
+        day_start_equity_usd=equity,
+        high_water_mark_usd=equity,
+        snapshot_at=checked_at,
+        daily_orders_count=daily_orders_count,
+        kill_switch_active=strategies_paused,
+        market_open=True,
+        # Broker adapters do not yet supply news/vol telemetry; pass None so the checker
+        # reports ERR_MISSING_REQUIRED_INPUT transparently in shadow/enforce mode.
+        news_blackout_active=None,
+    )
+    intent = OrderIntent(
+        client_order_id=client_order_id,
+        connection_id=account_id,
+        broker=broker,
+        environment="demo" if environment != "live" else "live",
+        symbol=symbol,
+        side=side,  # type: ignore[arg-type]
+        volume_lots=volume_lots,
+        notional_usd=float(estimated_notional) if estimated_notional and estimated_notional > 0 else 1.0,
+        stop_loss_risk_usd=stop_risk_est,
+        stop_distance=stop_dist,
+        spread=spread,
+        p90_daily_vol=None,
+        quote_at=now if reference_price is not None else None,
+        vol_at=None,
+    )
+    verdict = evaluate_order_intent(
+        _record_to_signed(latest),
+        intent,
+        state,
+        {key_id: public_pem},
+        now=now,
+        min_policy_seq=latest.policy_seq,
+        allow_live=False,
+    )
+    result = {
+        "evaluated": True,
+        "stage": stage,
+        "enforcementMode": mode,
+        "decision": verdict.decision if mode == "enforce" else ("WOULD_ALLOW" if verdict.allowed else "WOULD_DENY"),
+        "wouldBlock": not verdict.allowed,
+        "subCode": verdict.sub_code.value if verdict.sub_code else None,
+        "reason": verdict.reason,
+        "policyVersion": verdict.policy_version,
+        "policySeq": verdict.policy_seq,
+        "manifestId": latest.id,
+        "evaluatedAt": now.isoformat(),
+    }
+    append_audit(db, "broker.order_risk_evaluated", actor, order_id, result, workspace=workspace)
+    return result
