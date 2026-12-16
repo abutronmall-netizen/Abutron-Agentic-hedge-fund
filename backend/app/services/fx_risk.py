@@ -737,18 +737,28 @@ def evaluate_broker_order_risk(
     if observed_hwm is not None:
         hwm_eq = max(hwm_eq, observed_hwm)
 
-    # Broker ground truth (positions_get + orders_get) ALWAYS overrides telemetry; telemetry cannot hide positions.
-    if is_live and vmeta.get("pendingOrdersUnknown"):
+    # On live orders, broker-verified positions AND pending orders are mandatory.
+    # Telemetry file alone can NEVER vouch for "no open positions" (covers cTrader and MT5 read failures).
+    broker_pos: list[Any] | None = vmeta["openPositions"] if isinstance(vmeta.get("openPositions"), list) else None
+    broker_pending: list[Any] | None = vmeta["pendingOrders"] if isinstance(vmeta.get("pendingOrders"), list) else None
+    tel_pos: list[Any] | None = acct_tel["open_positions"] if isinstance(acct_tel.get("open_positions"), list) else None
+
+    if is_live and (vmeta.get("openPositionsUnknown") or broker_pos is None):
         return _deny_result(
             db, actor=actor, workspace=workspace, order_id=order_id, stage=stage,
             environment=environment, mode=mode, sub_code="ERR_MISSING_REQUIRED_INPUT",
-            reason="Broker pending orders lookup returned unavailable; cannot verify aggregate open exposure",
+            reason="Broker-verified open positions are unavailable; telemetry file cannot replace live broker positions",
             manifest_id=latest.id, now=now,
         )
-    broker_pos: list[Any] | None = vmeta["openPositions"] if isinstance(vmeta.get("openPositions"), list) else None
-    broker_pending: list[Any] = vmeta["pendingOrders"] if isinstance(vmeta.get("pendingOrders"), list) else []
-    tel_pos: list[Any] | None = acct_tel["open_positions"] if isinstance(acct_tel.get("open_positions"), list) else None
+    if is_live and (vmeta.get("pendingOrdersUnknown") or broker_pending is None):
+        return _deny_result(
+            db, actor=actor, workspace=workspace, order_id=order_id, stage=stage,
+            environment=environment, mode=mode, sub_code="ERR_MISSING_REQUIRED_INPUT",
+            reason="Broker-verified pending orders are unavailable; cannot verify aggregate live open exposure",
+            manifest_id=latest.id, now=now,
+        )
 
+    pending_list = broker_pending if broker_pending is not None else []
     raw_positions: list[Any] | None = None
     if broker_pos is not None:
         if tel_pos is not None and len(tel_pos) < len(broker_pos):
@@ -759,11 +769,11 @@ def evaluate_broker_order_risk(
                 manifest_id=latest.id, now=now,
             )
         # Broker ground truth cannot be replaced by telemetry entries.
-        raw_positions = [*broker_pos, *broker_pending]
+        raw_positions = [*broker_pos, *pending_list]
     elif tel_pos is not None:
-        raw_positions = [*tel_pos, *broker_pending]
-    elif broker_pending and not is_live:
-        raw_positions = list(broker_pending)
+        raw_positions = [*tel_pos, *pending_list]
+    elif pending_list and not is_live:
+        raw_positions = list(pending_list)
 
     if raw_positions is None and is_live:
         return _deny_result(
@@ -831,6 +841,18 @@ def evaluate_broker_order_risk(
     if p90_daily_vol is None or vol_at is None:
         p90_daily_vol = _positive_finite(sym_tel.get("p90_daily_vol"))
         vol_at = _parse_iso_utc(sym_tel.get("vol_at"))
+
+    # Reject negative/invalid broker UTC offsets as defense-in-depth so stale quotes cannot be shifted forward.
+    raw_utc_offset = vmeta.get("serverUtcOffsetSeconds")
+    if raw_utc_offset is not None:
+        offset_val = _finite(raw_utc_offset)
+        if offset_val is None or offset_val < 0 or offset_val > 14 * 3600:
+            return _deny_result(
+                db, actor=actor, workspace=workspace, order_id=order_id, stage=stage,
+                environment=environment, mode=mode, sub_code="ERR_STALE_MARKET_OR_ACCOUNT_FEED",
+                reason=f"Invalid serverUtcOffsetSeconds ({raw_utc_offset}); must be in [0, 50400]",
+                manifest_id=latest.id, now=now,
+            )
 
     # Never fabricate quote_at when the broker adapter omits it; missing quote_at fails closed.
     quote_at = _parse_iso_utc(vmeta.get("quoteAt"))

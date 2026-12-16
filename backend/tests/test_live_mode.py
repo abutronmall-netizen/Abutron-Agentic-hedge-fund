@@ -450,6 +450,22 @@ def test_mt5_computes_d1_p90_vol_and_reads_open_positions():
     assert len(val.metadata["pendingOrders"]) == 1
     assert val.metadata["pendingOrders"][0]["kind"] == "pending"
 
+    # Negative UTC offset must be rejected (cannot push a 3-hour-old price forward to look fresh!)
+    bad_adapter = MT5Adapter(cfg, {"LOGIN": "123", "PASSWORD": "pw", "SERVER": "Demo", "SERVER_UTC_OFFSET_SECONDS": "-10800"}, module=TelemetryMT5())
+    with pytest.raises(BrokerError, match="SERVER_UTC_OFFSET_SECONDS"):
+        bad_adapter.validate_order(BrokerOrderRequest(client_order_id="tel-neg-off", symbol="EURUSD", side="buy", volume_lots=0.01, stop_loss=1.0770))
+
+    # positions_get() returning None must set openPositionsUnknown=True
+    class NoPosMT5(TelemetryMT5):
+        def positions_get(self):
+            return None
+
+    unk_val = MT5Adapter(cfg, {"LOGIN": "123", "PASSWORD": "pw", "SERVER": "Demo"}, module=NoPosMT5()).validate_order(
+        BrokerOrderRequest(client_order_id="tel-nopos", symbol="EURUSD", side="buy", volume_lots=0.01, stop_loss=1.0770)
+    )
+    assert unk_val.metadata["openPositionsUnknown"] is True
+    assert "openPositions" not in unk_val.metadata
+
 
 def test_control_plane_live_always_enforces_kill_switch_required_and_telemetry_approves(client, tmp_path: Path, monkeypatch):
     class LiveFakeAdapter:
@@ -458,9 +474,11 @@ def test_control_plane_live_always_enforces_kill_switch_required_and_telemetry_a
             self.equity = 10_000.0
             self.balance = 9_500.0
             self.send_quote_at = True
-            self.open_positions: list[dict] | None = None
-            self.pending_orders: list[dict] | None = None
+            self.open_positions: list[dict] | None = []
+            self.pending_orders: list[dict] | None = []
+            self.positions_unknown = False
             self.pending_unknown = False
+            self.utc_offset: int | None = 0
 
         def check_connection(self):
             return BrokerAccountSnapshot(
@@ -477,12 +495,16 @@ def test_control_plane_live_always_enforces_kill_switch_required_and_telemetry_a
             meta: dict = {"lotSize": 100_000, "volumeMin": 0.01, "contractSize": 100_000.0}
             if self.send_quote_at:
                 meta["quoteAt"] = datetime.now(timezone.utc).isoformat()
-            if self.open_positions is not None:
+            if self.utc_offset is not None:
+                meta["serverUtcOffsetSeconds"] = self.utc_offset
+            if self.positions_unknown:
+                meta["openPositionsUnknown"] = True
+            elif self.open_positions is not None:
                 meta["openPositions"] = self.open_positions
-            if self.pending_orders is not None:
-                meta["pendingOrders"] = self.pending_orders
             if self.pending_unknown:
                 meta["pendingOrdersUnknown"] = True
+            elif self.pending_orders is not None:
+                meta["pendingOrders"] = self.pending_orders
             return BrokerValidation(
                 symbol=request.symbol,
                 bid=1.0799,
@@ -751,8 +773,42 @@ def test_control_plane_live_always_enforces_kill_switch_required_and_telemetry_a
     assert pend_unk.status_code == 201
     assert pend_unk.json()["status"] == "blocked"
     assert pend_unk.json()["riskSnapshot"]["fxRiskVerdict"]["subCode"] == "ERR_MISSING_REQUIRED_INPUT"
-    fake.open_positions = None
     fake.pending_unknown = False
+    fake.pending_orders = []
+
+    # cTrader-style missing openPositions (even when telemetry says open_positions: []) MUST fail closed on live!
+    _write_telemetry(telemetry_file, news_blackout=False, open_positions=[])
+    fake.open_positions = None
+    ct_no_pos = client.post(
+        f"/api/v1/brokers/accounts/{account_id}/orders/validate",
+        json={"clientOrderId": "live-ct-nopos", "symbol": "EURUSD", "side": "buy", "volumeLots": 0.01, "stopLoss": 1.0770},
+    )
+    assert ct_no_pos.status_code == 201
+    assert ct_no_pos.json()["status"] == "blocked"
+    assert ct_no_pos.json()["riskSnapshot"]["fxRiskVerdict"]["subCode"] == "ERR_MISSING_REQUIRED_INPUT"
+
+    # MT5 openPositionsUnknown=True (even when telemetry says open_positions: []) MUST fail closed on live!
+    fake.positions_unknown = True
+    mt5_pos_unk = client.post(
+        f"/api/v1/brokers/accounts/{account_id}/orders/validate",
+        json={"clientOrderId": "live-mt5-posunk", "symbol": "EURUSD", "side": "buy", "volumeLots": 0.01, "stopLoss": 1.0770},
+    )
+    assert mt5_pos_unk.status_code == 201
+    assert mt5_pos_unk.json()["status"] == "blocked"
+    assert mt5_pos_unk.json()["riskSnapshot"]["fxRiskVerdict"]["subCode"] == "ERR_MISSING_REQUIRED_INPUT"
+    fake.positions_unknown = False
+    fake.open_positions = []
+
+    # Defense-in-depth: negative serverUtcOffsetSeconds is rejected in fx_risk as well
+    fake.utc_offset = -10800
+    neg_off = client.post(
+        f"/api/v1/brokers/accounts/{account_id}/orders/validate",
+        json={"clientOrderId": "live-neg-offset", "symbol": "EURUSD", "side": "buy", "volumeLots": 0.01, "stopLoss": 1.0770},
+    )
+    assert neg_off.status_code == 201
+    assert neg_off.json()["status"] == "blocked"
+    assert neg_off.json()["riskSnapshot"]["fxRiskVerdict"]["subCode"] == "ERR_STALE_MARKET_OR_ACCOUNT_FEED"
+    fake.utc_offset = 0
 
     # 12. Raising kill switch flips /health, /auth/session, /system/config, and halts live validation immediately!
     kill_file.write_text("halt", encoding="utf-8")

@@ -142,6 +142,12 @@ class MT5Adapter(BrokerAdapter):
                 server_utc_offset = int(raw_offset)
             except ValueError as error:
                 raise BrokerError("invalid_config", "SERVER_UTC_OFFSET_SECONDS must be an integer number of seconds") from error
+            if server_utc_offset < 0 or server_utc_offset > 14 * 3600:
+                raise BrokerError(
+                    "invalid_config",
+                    "SERVER_UTC_OFFSET_SECONDS must be between 0 and 50400 seconds (negative offsets cannot be used because they shift stale quotes forward)",
+                )
+        metadata["serverUtcOffsetSeconds"] = server_utc_offset
         tick_time = getattr(tick, "time", None)
         if isinstance(tick_time, (int, float)) and tick_time > 0:
             from datetime import datetime, timezone
@@ -210,8 +216,12 @@ class MT5Adapter(BrokerAdapter):
         positions_get = getattr(mt5, "positions_get", None)
         if callable(positions_get):
             raw_positions = positions_get()
-            if raw_positions is not None:
+            if raw_positions is None:
+                metadata["openPositionsUnknown"] = True
+            else:
                 metadata["openPositions"] = [_parse_exposure(pos, is_pending=False) for pos in raw_positions]
+        else:
+            metadata["openPositionsUnknown"] = True
         orders_get = getattr(mt5, "orders_get", None)
         if callable(orders_get):
             raw_pending = orders_get()
@@ -219,6 +229,8 @@ class MT5Adapter(BrokerAdapter):
                 metadata["pendingOrdersUnknown"] = True
             else:
                 metadata["pendingOrders"] = [_parse_exposure(ord_item, is_pending=True) for ord_item in raw_pending]
+        else:
+            metadata["pendingOrdersUnknown"] = True
         validation = BrokerValidation(
             symbol=symbol, bid=bid, ask=ask, reference_price=reference,
             estimated_notional=notional, notional_currency=str(getattr(account, "currency", "")),
